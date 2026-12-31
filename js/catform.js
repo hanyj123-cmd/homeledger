@@ -253,13 +253,14 @@ export function openDeleteForm(api, account) {
 
 /**
  * 카테고리 추가/수정 창.
- * opts = { type, report_group, account (수정할 원래 행) }   → 저장되면 새 행으로 resolve, 닫으면 null
+ * opts = { type, report_group, account (수정할 원래 행), preset: { name, subtype, institution, last4, owner } (새 계좌에 미리 채울 값) }   → 저장되면 새 행으로 resolve, 닫으면 null
  * api 는 pageApi (h, toast, data, saveBatch)
  */
 export function openCategoryForm(api, opts) {
   const o = opts || {};
   const { h } = api;
   const existing = o.account ? L.rawAccount(o.account) : null;
+  const pre = (!existing && o.preset) || {};
   return new Promise((resolve) => {
     const ov = document.getElementById('overlay');
     if (!ov) { resolve(null); return; }
@@ -272,14 +273,14 @@ export function openCategoryForm(api, opts) {
     const st = {
       type: existing ? existing.type : (o.type || 'EXPENSE'),
       group: existing ? (existing.report_group || '') : (o.report_group && o.report_group !== '수입' ? o.report_group : '유흥비'),
-      subtype: existing ? existing.subtype : '', owner: existing ? (existing.owner || 'Joint') : 'Joint'
+      subtype: existing ? existing.subtype : (pre.subtype || ''), owner: existing ? (existing.owner || 'Joint') : (pre.owner || 'Joint')
     };
     const err = h('div', { class: 'err', id: 'cf-err', role: 'alert' });
     const body = h('div', { class: 'cf-body' });
-    const nameIn = h('input', { id: 'cf-name', type: 'text', autocomplete: 'off', maxlength: '60', value: existing ? existing.name || '' : '', placeholder: 'e.g. Pet care' });
-    const koIn = h('input', { id: 'cf-ko', type: 'text', autocomplete: 'off', maxlength: '60', value: existing ? existing.name_ko || '' : '', placeholder: '예: 반려동물' });
-    const instIn = h('input', { id: 'cf-inst', type: 'text', autocomplete: 'off', maxlength: '40', value: existing ? existing.institution || '' : '', placeholder: 'TD, RBC …' });
-    const l4In = h('input', { id: 'cf-last4', type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '40', value: existing ? existing.last4 || '' : '', placeholder: '1234  (' + '여러 장이면 1234, 5678)' });
+    const nameIn = h('input', { id: 'cf-name', type: 'text', autocomplete: 'off', maxlength: '60', value: existing ? existing.name || '' : pre.name || '', placeholder: 'e.g. Pet care' });
+    const koIn = h('input', { id: 'cf-ko', type: 'text', autocomplete: 'off', maxlength: '60', value: existing ? existing.name_ko || '' : '', placeholder: o.preset ? '예: 저축 통장' : '예: 반려동물' });
+    const instIn = h('input', { id: 'cf-inst', type: 'text', autocomplete: 'off', maxlength: '40', value: existing ? existing.institution || '' : pre.institution || '', placeholder: 'TD, RBC …' });
+    const l4In = h('input', { id: 'cf-last4', type: 'text', inputmode: 'numeric', autocomplete: 'off', maxlength: '40', value: existing ? existing.last4 || '' : pre.last4 || '', placeholder: '1234  (' + '여러 장이면 1234, 5678)' });
     const seg = (id, items, cur, on) => h('div', { class: 'segtd cf-seg', id, role: 'radiogroup' }, items.map(([v, lab]) => h('button', {
       type: 'button', class: v === cur ? 'on' : '', role: 'radio', 'aria-checked': String(v === cur), 'data-v': v, onclick: () => { on(v); draw(); }
     }, lab)));
@@ -287,7 +288,7 @@ export function openCategoryForm(api, opts) {
       const t = st.type;
       body.replaceChildren(...[
         existing ? null : h('div', { class: 'field' }, h('span', { class: 'lbl' }, 'Type (종류)'),
-          seg('cf-type', KINDS.map((k) => [k.key, k.label]), t, (v) => { st.type = v; })),
+          seg('cf-type', KINDS.filter((k) => !o.preset || k.key === 'ASSET' || k.key === 'LIABILITY').map((k) => [k.key, k.label]), t, (v) => { st.type = v; if (o.preset) st.subtype = ''; })),
         t === 'EXPENSE' ? h('div', { class: 'field' }, h('span', { class: 'lbl' }, 'Group (그룹)'),
           seg('cf-group', EXPENSE_GROUPS.map((g) => [g, L.GROUP_LABELS[g] || g]), st.group, (v) => { st.group = v; })) : null,
         (t === 'ASSET' || t === 'LIABILITY') ? h('div', { class: 'field' }, h('span', { class: 'lbl' }, 'Kind (세부 종류)'),
@@ -310,7 +311,7 @@ export function openCategoryForm(api, opts) {
       if (res.error) { err.textContent = res.error; return; }
       try {
         await api.saveBatch({ Accounts: [res.row] }, ['Accounts']);
-        api.toast(existing ? (active === false ? 'Hidden (숨겼어요)' : 'Saved (저장했어요)') : 'Added (추가했어요): ' + (res.row.name_ko || res.row.name));
+        api.toast(existing ? (active === false ? 'Hidden (숨겼어요)' : 'Saved (저장했어요)') : 'Added ' + res.row.name + ' (' + String(res.row.name_ko || res.row.name).replace(/[()]/g, ' ') + ' 추가했어요)');
         close(res.row);
       } catch (e) { err.textContent = '저장하지 못했습니다 (Could not save): ' + ((e && e.message) || e); }
     };

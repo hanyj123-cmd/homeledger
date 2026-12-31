@@ -167,6 +167,23 @@ ok(acts(prev([line('a', '2026-12-20', 5.25)], [], manual)) === 'MATCH', 'links t
 
 ok(B.suggest({ mask: '1234' }, Array.from(accMap.values())) === '1010' && B.suggest({ mask: '9' }, Array.from(accMap.values())) === '', 'account picked by last 4 digits');
 ok(B.range('auto', '1010', have, '2026-12-31').start === '2026-12-13' && B.range('auto', '1010', [], '2026-12-31').start === '2026-12-01' && B.range('90', '1010', have, '2026-12-31').start === '2026-10-02', 'period');
+const rbc = [acc('1020', 'ASSET', { name: 'RBC Chequing', last4: '1234' })];
+ok(B.suggest({ mask: '1234' }, rbc, 'TD Canada Trust') === '' && B.suggest({ mask: '1234' }, rbc, 'Royal Bank of Canada') === '1020', 'same digits at another bank are not suggested');
+const na = (a, inst, list) => { const x = B.newAccount(a, inst, list || [], ''); return [x.type, x.preset.subtype, x.preset.institution, x.preset.name, x.preset.last4].join('|'); };
+ok(na({ name: 'TD EVERY DAY CHEQUING ACCOUNT', mask: '1234', type: 'depository', subtype: 'checking' }, 'TD Canada Trust') === 'ASSET|CHEQUING|TD|TD Every Day Chequing Account|1234', 'chequing: ' + na({ name: 'TD EVERY DAY CHEQUING ACCOUNT', mask: '1234', type: 'depository', subtype: 'checking' }, 'TD Canada Trust'));
+ok(na({ name: 'High Interest', type: 'depository', subtype: 'savings' }, 'Royal Bank of Canada') === 'ASSET|SAVINGS|RBC|RBC High Interest|', 'savings, bank name in front');
+ok(/^LIABILITY\|CREDIT_CARD\|TD/.test(na({ name: 'Cash Back Visa', type: 'credit', subtype: 'credit card' }, 'TD Canada Trust')) && /^LIABILITY\|LOC/.test(na({ name: 'PERSONAL LINE OF CREDIT', type: 'credit' }, 'Scotiabank')) && /MORTGAGE/.test(na({ name: 'Home', type: 'loan', subtype: 'mortgage' }, 'RBC')) && /INVESTMENT/.test(na({ name: 'TFSA', type: 'investment' }, 'TD')), 'card, LOC, mortgage, investment');
+ok(/ 1234\|1234$/.test(na({ name: 'Chq', mask: '1234', type: 'depository' }, 'TD', [{ type: 'ASSET', name: 'TD Chq' }])), 'same name exists → last 4 digits added');
+ok(B.openingAmount('ASSET', 1000, -84.12) === 1084.12 && B.openingAmount('LIABILITY', 500, -84.12) === 415.88 && B.openingAmount('LIABILITY', 0, -20) === -20, 'opening balance worked back from the bank balance');
+// 카드: 지금 갚을 금액 500, 이번에 84.12 를 쓰고 20 을 갚음 → 기초 + 거래 = 장부에서 −500
+const om = new Map([['2010', acc('2010', 'LIABILITY')], ['3010', acc('3010', 'EQUITY')]]);
+const Lg = await import('../js/ledger.js');
+for (const owed of [500, 0, -30]) {
+  const net = -84.12 + 20, amt = B.openingAmount('LIABILITY', owed, net);
+  const rec = Lg.makeRecords(Lg.newForm({ kind: 'OPENING', date: '2026-12-01', amountText: String(amt), accountId: '2010' }), { accMap: om });
+  const p = rec.postings.find((x) => x.account_id === '2010').amount_cad;
+  ok(Math.abs(p + net + owed) < 0.005, 'card opening for ' + owed + ': ' + p);
+}
 const row = B.mapRow([], 'pa1', { acct: '1010', flip: true }, 'now');
 ok(B.readMap([row]).pa1.acct === '1010', 'account pairing saved');
 // ───────── 새 거래 알림 ─────────

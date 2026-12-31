@@ -402,6 +402,12 @@ function renderImport() {
     h, toast, state, fmt,
     accounts: state.data.accounts, accMap: state.d.accMap, data: state.data, items: state.d.items,
     reload: async () => { await reload(); },
+    // 은행 연결에서 가계부에 없는 계좌 추가 → 저장된 Accounts 행 (닫으면 null)
+    addAccount: async (o) => {
+      const row = await catform.openCategoryForm(Object.assign(pageApi(), { saveBatch: async (puts, order) => { await sync.saveBatch(puts, order); await reload(); } }), o);
+      if (row && state.tab === 'import') renderBody(true);
+      return row;
+    },
     goToTxns: (month) => { if (month) state.month = month; state.query = ''; state.acct = ''; state.tab = 'txns'; renderAll(); }
   }));
 }

@@ -88,15 +88,48 @@ export function skipRow(settings, bankAccId, add, drop, now) {
   if (next.size === cur.size && Array.from(next).every((x) => cur.has(x))) return null;
   return M.metaRow(settings, skipKey(bankAccId), Array.from(next).slice(-200), 'bank', now);
 }
-/** 카드·계좌 끝 4자리가 하나만 맞으면 그 계좌를 미리 골라 둡니다 (저장은 가져올 때) */
-export function suggest(bankAcc, accounts) {
+const bankCode = (text) => { const b = BANKS.find((x) => x[0].test(text || '')); return b ? b[1] : ''; };
+/** 끝 4자리가 하나만 맞으면 그 계좌를 미리 골라 둡니다 (저장은 가져올 때). 은행이 다르면 우연히 같은 번호이므로 고르지 않음 */
+export function suggest(bankAcc, accounts, institution) {
   const mask = String((bankAcc && bankAcc.mask) || '');
   if (!/^\d{4}$/.test(mask)) return '';
-  const hit = (accounts || []).filter((a) => Lg.isMoneyAccount(a) && last4List(a.last4).indexOf(mask) >= 0);
+  const hit = (accounts || []).filter((a) => Lg.isMoneyAccount(a) && last4List(a.last4).indexOf(mask) >= 0)
+    .filter((a) => { const x = bankCode(institution), y = bankCode(a.institution) || bankCode(a.name); return !x || !y || x === y; });
   return hit.length === 1 ? String(hit[0].account_id) : '';
 }
 
+const BANKS = [[/\bTD\b/i, 'TD'], [/\bRBC\b|royal bank/i, 'RBC'], [/\bCIBC\b/i, 'CIBC'], [/scotia/i, 'BNS'], [/\bBMO\b|bank of montreal/i, 'BMO'], [/\bMBNA\b/i, 'MBNA'], [/rogers/i, 'Rogers'], [/tangerine/i, 'Tangerine']];
+/** 은행이 알려 준 계좌 → 계좌 추가 창에 미리 채울 값 (사용자가 고친 뒤 저장) */
+export function newAccount(bankAcc, institution, accounts, owner) {
+  const a = bankAcc || {};
+  const sub = String(a.subtype || '').toLowerCase(), t = String(a.type || '').toLowerCase(), nm = String(a.name || '').trim();
+  const loc = /line of credit|home equity/.test(sub) || /line of credit|\bLOC\b/i.test(nm);
+  let type = 'ASSET', subtype = 'CHEQUING';
+  if (loc) { type = 'LIABILITY'; subtype = 'LOC'; }
+  else if (t === 'credit') { type = 'LIABILITY'; subtype = 'CREDIT_CARD'; }
+  else if (t === 'loan') { type = 'LIABILITY'; subtype = /mortgage/.test(sub) || /mortgage/i.test(nm) ? 'MORTGAGE' : 'INSTALLMENT'; }
+  else if (t === 'investment' || t === 'brokerage') subtype = 'INVESTMENT';
+  else if (/savings|cd|gic|money market/.test(sub) || /saving/i.test(nm)) subtype = 'SAVINGS';
+  const hit = BANKS.find((b) => b[0].test(institution || '')) || BANKS.find((b) => b[0].test(nm));
+  const bank = hit ? hit[1] : String(institution || '').trim();
+  const nice = nm === nm.toUpperCase() ? nm.toLowerCase().replace(/(^|[\s/-])([a-z])/g, (m, p, c) => p + c.toUpperCase()).replace(/\b(Td|Rbc|Cibc|Bmo|Mbna|Tfsa|Rrsp|Gic|Loc|Fhsa|Us)\b/g, (m) => m.toUpperCase()) : nm;
+  let name = (bank && nice.toLowerCase().indexOf(bank.toLowerCase()) < 0 ? bank + ' ' : '') + (nice || 'Account');
+  const last4 = /^\d{4}$/.test(String(a.mask || '')) ? String(a.mask) : '';
+  const taken = (accounts || []).some((x) => x.type === type && String(x.name || '').trim().toLowerCase() === name.toLowerCase());
+  if (taken && last4) name += ' ' + last4;
+  return { type, preset: { name: name.slice(0, 60), subtype, institution: bank.slice(0, 40), last4, owner: owner || 'Joint' } };
+}
+
+/**
+ * 새 계좌의 기초잔액: 지금 은행 잔액에서 이번에 가져오는 거래를 거꾸로 뺀 값.
+ * bankBalance = 은행 앱에 보이는 값 (계좌는 보유액, 카드·대출은 갚을 금액), net = 이번 거래들이 이 계좌에 준 합계(장부 부호)
+ */
+export function openingAmount(type, bankBalance, net) {
+  return Math.round((type === 'LIABILITY' ? bankBalance + net : bankBalance - net) * 100) / 100;
+}
+
 const shift = (iso, days) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); };
+export const dayBefore = (iso) => shift(iso, -1);
 /** 읽어 올 기간. auto = 이 계좌의 마지막 명세서 줄 − 7일부터 (없으면 30일), 최대 180일 */
 export function range(kind, accountId, stmtLines, today) {
   const oldest = shift(today, -180);

@@ -1,5 +1,5 @@
 // 가져오기 화면의 "은행 연결" 카드. importui.js 에서 bankCard(api) 로 불러 씁니다.
-//   api = { h, toast, accounts, settings, stmtLines, saveMap(은행 계좌 id, 장부 계좌 id), checkAll() → 새 거래 목록, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
+//   api = { h, toast, accounts, settings, stmtLines, saveMap(은행 계좌 id, 장부 계좌 id), addAccount(은행 계좌, 은행 연결) → 새 장부 계좌 id, checkAll() → 새 거래 목록, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
 import * as B from './bank.js';
 import * as Lg from './ledger.js';
 import { getToken } from './auth.js';
@@ -125,11 +125,18 @@ export function bankCard(api) {
   function accountRow(it, a, test) {
     const saved = map[a.id] || {};
     const known = (id) => id && api.accounts.some((x) => String(x.account_id) === String(id));
-    const cur = S.pick[a.id] !== undefined ? S.pick[a.id] : known(saved.acct) ? String(saved.acct) : B.suggest(a, api.accounts);
+    const cur = S.pick[a.id] !== undefined ? S.pick[a.id] : known(saved.acct) ? String(saved.acct) : B.suggest(a, api.accounts, it.institution);
     const title = B.acctTitle(a);
-    const sel = h('select', { class: 'bank-acct', 'aria-label': title + ' — Ledger account (장부 계좌)', onchange: (e) => { S.pick[a.id] = e.target.value; redraw(); } },
+    const sel = h('select', { class: 'bank-acct', 'aria-label': title + ' — Ledger account (장부 계좌)', onchange: (e) => { if (e.target.value === '+') { addNew(); return; } S.pick[a.id] = e.target.value; redraw(); } },
       h('option', { value: '' }, 'Choose the ledger account… (장부 계좌 고르기)'),
-      api.accounts.map((x) => h('option', { value: x.account_id, selected: String(x.account_id) === cur }, Lg.accLabel(x))));
+      api.accounts.map((x) => h('option', { value: x.account_id, selected: String(x.account_id) === cur }, Lg.accLabel(x))),
+      test ? null : h('option', { value: '+' }, '+ Add as a new account… (가계부에 새 계좌로 추가)'));
+    // 가계부에 없는 계좌: 은행이 알려 준 내용으로 계좌 추가 창을 채우고, 저장하면 바로 짝지음
+    async function addNew() {
+      const id = await api.addAccount(a, it);
+      if (id) { S.pick[a.id] = id; S.msg = 'Account added. Now get its transactions (계좌를 추가했어요. 이제 거래를 가져오세요)'; S.err = ''; }
+      redraw();
+    }
     const get = () => run('Reading from the bank… (은행에서 읽는 중)', async () => {
       const r = B.range(S.range, cur, test ? [] : api.stmtLines, Lg.todayStr());
       const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
@@ -139,6 +146,7 @@ export function bankCard(api) {
     });
     return h('div', { class: 'bank-row' },
       h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, title), sel),
+      !cur && !test ? btn('Add to the ledger (가계부에 새로 추가)', addNew, { class: 'btn secondary sm bank-new' }) :
       btn('Get transactions (거래 가져오기)', get, { class: 'btn sm bank-get', disabled: !!S.busy || !cur || it.needsLogin }));
   }
 

@@ -8,6 +8,7 @@ import { SOURCE_LABEL, askAI } from './categorize.js';
 import { CONFIG } from './config.js';
 import * as R from './receipts.js';
 import * as B from './bank.js';
+import * as M from './meta.js';
 import { bankCard } from './bankui.js';
 import * as Inbox from './bankinbox.js';
 
@@ -34,7 +35,7 @@ export function queueShots(files, accountId) {
 export function queueBank(b) { reset(); S.queued = b; }
 
 export function reset() {
-  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null, queued: null });
+  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null, queued: null, balance: '' });
 }
 
 export function resetIfDone() { if (S.done) reset(); }
@@ -47,7 +48,8 @@ export function render(api) {
   const { h, fmt } = api;
   const root = h('div', { id: 'import-root' });
   if (S.pending && S.accountId && !api.accMap.has(String(S.accountId))) S.accountId = '';
-  S.live = { draw, showBank, inbox };
+  const saveMap = (id, acct) => sync.saveBatch({ Settings: [B.mapRow(api.data.settings, id, { acct }, Lg.nowIso())] }, ['Settings']);
+  S.live = { draw, showBank, inbox, saveMap };
   if (S.queued) showBank(S.queued); else draw();
   if (S.pending && S.accountId) { const fs = S.pending; S.pending = null; onImages(fs); }
   return root;
@@ -58,7 +60,13 @@ export function render(api) {
     if (S.done) { root.append(doneCard()); return; }
     if (S.kind !== 'BANK') root.append(bankCard({
       h, toast: api.toast, accounts: moneyAccounts(), settings: api.data.settings, stmtLines: api.data.stmtLines,
-      saveMap: (id, acct) => sync.saveBatch({ Settings: [B.mapRow(api.data.settings, id, { acct }, Lg.nowIso())] }, ['Settings']),
+      saveMap: (id, acct) => S.live.saveMap(id, acct),
+      addAccount: async (acc, item) => {
+        const row = await api.addAccount(B.newAccount(acc, item.institution, api.accounts, M.ownerFor(M.readAll(api.data.settings).users, item.by)));
+        if (!row) return '';
+        await S.live.saveMap(acc.id, String(row.account_id));
+        return String(row.account_id);
+      },
       checkAll: async () => { await Inbox.check(() => api.data, { force: true }); return S.live.inbox(); },
       redraw: () => S.live.draw(), onLines: (b) => S.live.showBank(b)
     }), pickCard());
@@ -285,6 +293,21 @@ export function render(api) {
     const n = t.news + t.matched, x = leftOut().length;
     return !n && x ? 'Leave out ' + x + ' (' + x + '건 제외하기)' : 'Import ' + n + ' line(s) (' + n + '건 가져오기)';
   }
+  // 가계부에 거래가 하나도 없는 계좌 (방금 추가한 계좌)
+  function isNewAcct() { return S.kind === 'BANK' && !isTest() && api.accMap.has(String(S.accountId)) && !api.items.some((it) => it.ps.some((p) => String(p.account_id) === String(S.accountId))); }
+  /** 적어 준 은행 잔액에 맞는 기초잔액 거래. 안 적었거나 0 이면 null, 잘못 적었으면 오류 */
+  function openingFor(rec) {
+    if (!isNewAcct() || !String(S.balance).trim()) return null;
+    const bal = L.parseMoney(S.balance);
+    if (bal === null || !Number.isFinite(bal)) throw new Error('Check the balance you typed (적은 잔액을 확인하세요)');
+    const net = rec.puts.Postings.filter((p) => String(p.account_id) === String(S.accountId)).reduce((s, p) => s + p.amount_cad, 0);
+    const amt = B.openingAmount(api.accMap.get(String(S.accountId)).type, bal, net);
+    if (!amt) return null;
+    const first = S.preview.map((r) => r.line.date).sort()[0];
+    const out = Lg.makeRecords(Lg.newForm({ kind: 'OPENING', date: B.dayBefore(first), amountText: String(amt), accountId: String(S.accountId), memo: 'Set from the bank balance (은행 잔액에 맞춤)' }), { accMap: api.accMap });
+    if (out.error) throw new Error(out.error);
+    return out;
+  }
   function isTest() { return !!(S.bank && S.bank.test); }
   function bankHead() {
     const n = S.parsed.lines.length;
@@ -292,6 +315,10 @@ export function render(api) {
       h('div', { class: 'row-title' }, S.bank.name),
       h('div', { class: 'row-sub' }, n ? n + ' transactions read (거래 ' + n + '건을 읽었어요)' : 'Nothing posted in this period (이 기간에 확정된 거래가 없어요)'),
       S.bank.waiting ? h('div', { class: 'note' }, S.bank.waiting + ' still pending at the bank, they come next time (아직 확정되지 않은 ' + S.bank.waiting + '건은 다음에 들어와요)') : null,
+      isNewAcct() && n ? h('label', { class: 'field', id: 'imp-balance' },
+        h('span', { class: 'lbl' }, api.accMap.get(String(S.accountId)).type === 'LIABILITY' ? 'Amount owed at the bank now (지금 은행에 갚을 금액 · 안 적어도 돼요)' : 'Balance at the bank now (지금 은행 잔액 · 안 적어도 돼요)'),
+        h('input', { type: 'text', id: 'imp-bal', inputmode: 'decimal', autocomplete: 'off', value: S.balance, placeholder: '0.00', oninput: (e) => { S.balance = e.target.value; } }),
+        h('span', { class: 'hint' }, 'This account is new. With the balance filled in, the opening balance is worked out so the ledger matches the bank (새 계좌라서, 잔액을 넣으면 기초잔액을 계산해 가계부 잔액을 은행과 맞춰요)')) : null,
       isTest() ? h('div', { class: 'note', id: 'imp-test' }, 'Test bank: made-up transactions, nothing can be saved (연습용 은행이에요. 가짜 거래라 장부에 저장되지 않아요)') : null);
   }
 
@@ -444,6 +471,8 @@ export function render(api) {
         accountId: S.accountId, accMap: api.accMap, rules: api.data.rules, profile: prof, now: Lg.nowIso()
       });
       // 이 은행 계좌가 장부의 어느 계좌인지, 부호를 뒤집었는지 기억 (다른 기기에서도 같이 씀)
+      const open0 = openingFor(rec);
+      if (open0) { rec.puts.Postings.push(...open0.postings); rec.puts.Transactions.push(open0.txn); }
       if (S.bank) {
         const id = S.bank.bankAccId;
         const back = S.preview.filter((r) => r.line.ignored && r.action !== 'SKIP').map((r) => r.line.bankId);
