@@ -1,0 +1,129 @@
+// 은행 연결: 서버(apps-script/BankApi.gs)를 가짜 Plaid 로 돌려 보고, 가져오기 중복 판단을 확인.  실행: node tests/bank.test.mjs
+import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
+import * as I from '../js/importer.js';
+import * as B from '../js/bank.js';
+import { CONFIG } from '../js/config.js';
+
+let n = 0, bad = 0;
+const ok = (c, m) => { n++; if (!c) { bad++; console.log('FAIL', m); } };
+
+// ───────── 서버 ─────────
+const SECRET = 'prod-secret-xyz', TOKEN = 'access-production-abc';
+function server(over) {
+  const props = new Map(Object.entries(Object.assign({ PLAID_CLIENT_ID: 'cid', PLAID_SECRET_SANDBOX: 'sb', PLAID_SECRET_PRODUCTION: SECRET, BANK_ALLOWED_EMAILS: 'Me@x.com, wife@x.com' }, over)));
+  const w = { props, calls: [], tok: { aud: CONFIG.CLIENT_ID, email: 'me@x.com', email_verified: 'true' }, plaid: {}, exchanged: 0 };
+  const reply = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
+  const ctx = {
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (props.has(k) ? props.get(k) : null), setProperty: (k, v) => props.set(k, v), deleteProperty: (k) => props.delete(k), getProperties: () => Object.fromEntries(props) }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ t, setMimeType() { return this; } }) },
+    Utilities: { DigestAlgorithm: { SHA_256: 1 }, computeDigest: () => Array.from({ length: 32 }, (_, i) => i - 16) },
+    UrlFetchApp: { fetch: (url, o) => {
+      if (/tokeninfo/.test(url)) return w.tok ? reply(200, w.tok) : reply(400, {});
+      const u = new URL(url), body = JSON.parse(o.payload);
+      w.calls.push({ host: u.host, path: u.pathname, body, headers: o.headers });
+      const r = w.plaid[u.pathname]; const v = typeof r === 'function' ? r(body) : r;
+      return v && v.error_code ? reply(400, v) : reply(200, v || {});
+    } }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(readFileSync(new URL('../apps-script/BankApi.gs', import.meta.url), 'utf8'), ctx);
+  w.raw = (contents) => ctx.bankRoute_({ postData: { contents } });
+  w.post = (p) => { const r = w.raw(JSON.stringify(Object.assign({ token: 't' }, p))); return r && JSON.parse(r.t); };
+  return w;
+}
+const ACCTS = [{ account_id: 'pa1', name: 'TD CHEQUING', mask: '1234', type: 'depository', subtype: 'checking', balances: { current: 5 } }];
+
+let s = server();
+ok(s.post({ action: 'parseReceipt' }) === null && s.raw('not json') === null, 'other actions fall through to the existing doPost');
+const actions = ['bankStatus', 'bankLink', 'bankFinish', 'bankTxns', 'bankRemove'];
+const refused = (srv, code, why) => ok(actions.every((action) => { const r = srv.post({ action, env: 'production' }); return r.ok === false && r.code === code; }) && !srv.calls.length, why);
+s = server(); s.tok = null; refused(s, 'auth', 'expired sign-in refused');
+s = server(); s.tok.aud = 'other-app'; refused(s, 'auth', 'token of another app refused');
+s = server(); s.tok.email = 'stranger@x.com'; refused(s, 'denied', 'stranger refused');
+s = server(); s.tok.email_verified = 'false'; refused(s, 'denied', 'unverified e-mail refused');
+s = server({ BANK_ALLOWED_EMAILS: '' }); refused(s, 'config', 'no list → everyone refused');
+
+s = server();
+s.plaid['/link/token/create'] = { link_token: 'lt1', hosted_link_url: 'https://secure.plaid.com/hl/1' };
+let r = s.post({ action: 'bankLink', env: 'production' });
+const c0 = s.calls[0];
+ok(r.ok && /^https:\/\/secure\.plaid/.test(r.url) && c0.host === 'production.plaid.com' && c0.body.products.join() === 'transactions' && c0.body.country_codes.join() === 'CA' && c0.body.hosted_link, 'link request: transactions only, Canada, hosted');
+s.plaid['/link/token/get'] = { link_sessions: [{}] };
+r = s.post({ action: 'bankFinish' });
+ok(r.added.length === 0 && r.pending === 1 && r.used === 0, 'still open → kept');
+s.plaid['/link/token/get'] = { link_sessions: [{ finished_at: 'x', results: { item_add_results: [{ public_token: 'pt', institution: { name: 'TD Canada Trust' } }] } }] };
+s.plaid['/item/public_token/exchange'] = () => { s.exchanged++; return { access_token: TOKEN, item_id: 'it1' }; };
+s.plaid['/accounts/get'] = { accounts: ACCTS };
+r = s.post({ action: 'bankFinish' });
+ok(r.added.join() === 'it1' && r.used === 1 && r.items[0].institution === 'TD Canada Trust' && r.items[0].accounts[0].mask === '1234', 'finished → saved');
+r = s.post({ action: 'bankFinish' });
+ok(s.exchanged === 1 && r.used === 1 && r.pending === 0, 'second call does not exchange again');
+// 계좌 목록 읽기가 실패해도 토큰은 남아야 함 (연결 하나를 날리지 않게)
+const s2 = server();
+s2.plaid = Object.assign({}, s.plaid, { '/accounts/get': { error_code: 'INTERNAL_SERVER_ERROR' } });
+s2.post({ action: 'bankLink', env: 'production' });
+r = s2.post({ action: 'bankFinish' });
+ok(r.items.length === 1 && s2.props.get('BANK_ITEM_it1').includes(TOKEN), 'token kept when the account list fails');
+
+const T = (id, amount, o) => Object.assign({ transaction_id: id, date: '2026-12-20', name: 'n', original_description: 'TIM HORTONS #12', amount, iso_currency_code: 'CAD', pending: false }, o);
+s.plaid['/transactions/get'] = (b) => ({ accounts: ACCTS, total_transactions: 3, transactions: [T('a', 5.25), T('b', -100), T('c', 9, { pending: true })].slice(b.options.offset, b.options.offset + 2) });
+r = s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' });
+ok(r.lines.length === 2 && r.waiting === 1 && r.lines[0].amount === 5.25 && r.lines[0].description === 'TIM HORTONS #12', 'all pages read, pending left out');
+ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: 'x', end: 'y' }).code === 'bad_request', 'bad dates');
+s.plaid['/transactions/get'] = { error_code: 'PRODUCT_NOT_READY' };
+ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' }).code === 'wait', 'not ready yet');
+s.plaid['/transactions/get'] = { error_code: 'ITEM_LOGIN_REQUIRED' };
+ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' }).code === 'login' && s.post({ action: 'bankStatus' }).items[0].needsLogin, 'login needed is remembered');
+r = s.post({ action: 'bankLink', itemId: 'it1' });
+const upd = s.calls[s.calls.length - 1].body;
+ok(upd.access_token === TOKEN && !upd.products, 'signing in again reuses the connection');
+s.plaid['/item/get'] = { item: { error: null } };
+r = s.post({ action: 'bankFinish' });
+ok(r.used === 1 && !r.items[0].needsLogin && r.added.length === 1, 'signed in again, no slot used');
+s.props.set('BANK_USED_PRODUCTION', '10');
+ok(s.post({ action: 'bankLink', env: 'production' }).code === 'limit' && s.post({ action: 'bankLink', env: 'sandbox' }).ok, 'limit of 10 for real banks only');
+// 어떤 응답에도 비밀값이 없어야 함
+const all = JSON.stringify([s.post({ action: 'bankStatus' }), r, s.post({ action: 'bankLink', itemId: 'it1' })]);
+ok(!all.includes(TOKEN) && !all.includes(SECRET), 'no token or key in any answer');
+r = s.post({ action: 'bankRemove', itemId: 'it1' });
+ok(r.items.length === 0 && !s.props.has('BANK_ITEM_it1') && r.used === 10, 'removed; the slot stays used');
+
+// ───────── 가져오기 ─────────
+const acc = (id, type, o) => Object.assign({ account_id: id, name: id, type, is_active: true, currency: 'CAD' }, o);
+const accMap = new Map([['1010', acc('1010', 'ASSET', { last4: '1234' })], ['9999', acc('9999', 'EXPENSE')]]);
+const line = (id, date, amount, d) => ({ id, date, amount, description: d || 'TIM HORTONS #12', currency: 'CAD' });
+const prev = (rows, stmtLines, items) => I.buildPreview(I.linesFromBank(rows).lines, { accountId: '1010', accMap, accounts: Array.from(accMap.values()), rules: [], items: items || [], stmtLines, bank: true });
+const save = (p) => I.buildRecords(p, { accountId: '1010', accMap, rules: [], profile: null, now: '2026-12-31T00:00:00Z' });
+const acts = (p) => p.map((x) => x.action).join();
+
+let L0 = I.linesFromBank([line('a', '2026-12-20', 5.25), line('b', '2026-12-20', -100), Object.assign(line('u', '2026-12-20', 7), { currency: 'USD' })]);
+ok(L0.lines.length === 2 && L0.lines[0].amount === 5.25 && L0.lines[1].amount === -100 && L0.skipped.length === 1, 'money out is +, USD left out with a reason');
+ok(I.linesFromBank([line('a', '2026-12-20', 5.25)], { flip: true }).lines[0].amount === -5.25, 'flip');
+
+const first = save(prev([line('a', '2026-12-20', 5.25)], []));
+const have = first.puts.StatementLines;
+ok(have[0].bank_txn_id === 'a' && first.puts.Postings.find((p) => p.account_id === '1010').amount_cad === -5.25, 'saved with the bank id, money leaves the account');
+ok(acts(prev([line('a', '2026-12-20', 5.25)], have)) === 'SKIP', 'same transaction again → skipped');
+ok(acts(prev([line('a', '2026-12-20', 5.25, 'renamed by the bank')], have)) === 'SKIP', 'renamed by the bank → still the same');
+ok(acts(prev([line('b', '2026-12-21', 5.25), line('a', '2026-12-20', 5.25)], have)) === 'NEW,SKIP', 'same coffee next day is a new one');
+const same = prev([line('b', '2026-12-20', 5.25), line('a', '2026-12-20', 5.25)], have);
+ok(acts(same) === 'NEW,SKIP' && same[0].line.dedupe_key !== have[0].dedupe_key, 'same coffee twice on one day is a new one with its own key');
+const keys = save(prev([line('a', '2026-12-20', 5.25), line('b', '2026-12-20', 5.25)], have).map((x) => Object.assign(x, { action: 'NEW' }))).puts.StatementLines.map((x) => x.dedupe_key).concat(have[0].dedupe_key);
+ok(new Set(keys).size === 3, '"import anyway" keeps keys unique');
+// CSV 로 이미 넣은 거래 (고유번호 없음, 이름·날짜 표기 다름)
+const csv = [{ stmt_line_id: 's1', account_id: '1010', date: '2026-12-19', amount: 5.25, description_raw: 'Tim H', dedupe_key: '1010|2026-12-19|525|1', deleted: false }];
+ok(acts(prev([line('a', '2026-12-20', 5.25), line('b', '2026-12-20', 5.25)], csv)) === 'SKIP,NEW', 'one CSV line absorbs only one');
+// 반대로 은행 연결 뒤에 같은 CSV 를 올려도 중복
+const p2 = I.buildPreview([{ date: '2026-12-20', description: 'TIM HORTONS #12', merchant: 'TIM HORTONS', amount: 5.25 }], { accountId: '1010', accMap, accounts: [], rules: [], items: [], stmtLines: have });
+ok(p2[0].action === 'SKIP', 'CSV after the bank feed → duplicate');
+// 손으로 적어 둔 거래와 연결
+const manual = [{ txn: { txn_id: 't1', date: '2026-12-18', merchant: 'Tim Hortons' }, ps: [{ account_id: '1010', amount_cad: -5.25 }], desc: { kind: 'EXPENSE' } }];
+ok(acts(prev([line('a', '2026-12-20', 5.25)], [], manual)) === 'MATCH', 'links to the one typed by hand');
+
+ok(B.suggest({ mask: '1234' }, Array.from(accMap.values())) === '1010' && B.suggest({ mask: '9' }, Array.from(accMap.values())) === '', 'account picked by last 4 digits');
+ok(B.range('auto', '1010', have, '2026-12-31').start === '2026-12-13' && B.range('auto', '1010', [], '2026-12-31').start === '2026-12-01' && B.range('90', '1010', have, '2026-12-31').start === '2026-10-02', 'period');
+const row = B.mapRow([], 'pa1', { acct: '1010', flip: true }, 'now');
+ok(B.readMap([row]).pa1.acct === '1010', 'account pairing saved');
+console.log(bad ? bad + ' of ' + n + ' FAILED' : 'bank tests passed (' + n + ' checks)'); process.exit(bad ? 1 : 0);

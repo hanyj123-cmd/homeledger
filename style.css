@@ -2566,3 +2566,23 @@ input.pe-in.mine { border-color: var(--green); background: var(--tint); }
 .bk-tnote { margin: 0 0 10px; }
 /* 요약 띠: 저축률 아래 통장 기준 · 회사 매칭 */
 .sm-rnote { margin-top: 6px; font-size: 0.8rem; opacity: 0.92; line-height: 1.4; }
+
+/* ───── 은행 연결 (가져오기) ───── */
+.bank-card h3 { margin: 0 0 8px; }
+.bank-card .hint { min-height: 0; }
+.bank-range { max-width: 320px; }
+.bank-item { border-top: 1px solid var(--line); padding: 14px 0 6px; }
+.bank-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.bank-row { display: flex; align-items: flex-end; gap: 12px; padding: 8px 0; }
+.bank-row .row-main { flex: 1; min-width: 0; }
+.bank-row select { width: 100%; margin-top: 4px; }
+.bank-row .btn { flex: none; min-height: 44px; }
+.bank-link { background: var(--tint); border-radius: var(--radius); padding: 14px 16px; margin: 8px 0; }
+.bank-link p { margin: 0; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
+@media (max-width: 640px) {
+  .bank-row { flex-direction: column; align-items: stretch; gap: 8px; }
+}
+.bank-test { margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: var(--tint); color: var(--green-ink); font-size: 0.78rem; font-weight: 500; }
+.bank-card .row-title, #imp-bank-head .row-title { white-space: normal; overflow-wrap: anywhere; }   /* 끝 4자리가 잘리지 않게 */
+@media (max-width: 640px) { .imp-page .stat { padding-left: 10px; padding-right: 8px; } .imp-page .stat-v { font-size: 0.92rem; } }

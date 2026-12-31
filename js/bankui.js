@@ -1,0 +1,132 @@
+// 가져오기 화면의 "은행 연결" 카드. importui.js 에서 bankCard(api) 로 불러 씁니다.
+//   api = { h, toast, accounts, settings, stmtLines, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
+import * as B from './bank.js';
+import * as Lg from './ledger.js';
+import { getToken } from './auth.js';
+
+const S = {
+  st: null, busy: '', err: '', errCode: '', msg: '',
+  link: null,        // { url, env } Plaid 로그인 페이지 주소 (30분 동안 유효)
+  confirm: '',       // 연결 끊기를 한 번 더 묻는 연결 id
+  pick: {},          // 아직 저장하지 않은 계좌 짝
+  range: 'auto', asked: false
+};
+export function _state() { return S; }
+let redraw = () => {};
+let watching = false;
+
+async function run(label, fn) {
+  if (S.busy) return;
+  S.busy = label; S.err = ''; S.errCode = ''; S.msg = ''; redraw();
+  try { await fn(); } catch (e) { S.err = (e && e.message) || String(e); S.errCode = (e && e.code) || ''; }
+  S.busy = ''; redraw();
+}
+const load = () => run('Checking… (확인 중)', async () => {
+  S.st = await B.call('bankStatus');
+  if (S.st.pending) await finish();      // 앱을 닫은 사이에 끝난 연결 마무리
+});
+async function finish() {
+  S.st = await B.call('bankFinish');
+  if (S.st.added.length) { S.link = null; S.msg = 'Connected (연결됐어요)'; }
+  if (S.st.errors.length) S.err = S.st.errors[0];
+}
+const check = () => run('Checking the connection… (연결을 확인하는 중)', async () => {
+  await finish();
+  if (!S.st.added.length && !S.st.errors.length) S.msg = 'Not finished yet. Complete the bank sign-in, then check again (아직 끝나지 않았어요. 은행 로그인을 마친 뒤 다시 확인해 주세요)';
+});
+const start = (body) => run('Preparing the sign-in page… (로그인 페이지 준비 중)', async () => { S.link = await B.call('bankLink', body); });
+
+// 은행 로그인 페이지에 다녀오면 저절로 확인
+function watch() {
+  if (watching || typeof document === 'undefined') return;
+  watching = true;
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.link && S.link.opened && !S.busy) check(); });
+}
+
+export function bankCard(api) {
+  const { h } = api;
+  redraw = api.redraw;
+  watch();
+  const card = h('section', { class: 'card bank-card', id: 'bank-card', 'aria-label': 'Bank connection (은행 연결)' }, h('h3', null, 'Bank connection (은행 연결)'));
+  const add = (...k) => card.append(...k.filter(Boolean));
+  const btn = (label, onclick, o) => h('button', Object.assign({ type: 'button', class: 'btn secondary sm', disabled: !!S.busy, onclick }, o || {}), label);
+
+  if (!getToken()) { add(h('p', { class: 'hint' }, 'Sign in at the top to use this (위쪽에서 로그인하면 쓸 수 있어요)')); return card; }
+  if (!S.asked) { S.asked = true; setTimeout(load, 0); }
+
+  if (S.busy) add(h('p', { class: 'note', role: 'status', id: 'bank-busy' }, S.busy));
+  if (S.msg) add(h('p', { class: 'note', role: 'status', id: 'bank-msg' }, S.msg));
+  if (S.err) add(h('p', { class: 'err', role: 'alert', id: 'bank-err' }, S.err));
+  if (!S.st) {
+    if (S.errCode === 'setup') add(h('p', { class: 'hint' }, 'Add BankApi.gs to Apps Script and deploy a new version (Apps Script 에 BankApi.gs 를 넣고 새 버전으로 배포해 주세요)'));
+    if (!S.busy) add(h('div', { class: 'btnrow' }, btn('Check again (다시 확인)', load, { id: 'bank-retry' })));
+    return card;
+  }
+
+  const st = S.st;
+  if (S.link) {
+    const real = S.link.env === 'production';
+    const a = h('a', { class: 'btn', id: 'bank-open', href: S.link.url, target: '_blank', rel: 'noopener noreferrer', onclick: () => { S.link.opened = true; } }, 'Open the bank sign-in page (은행 로그인 페이지 열기)');
+    add(h('div', { class: 'bank-link', id: 'bank-link' },
+      h('p', null, real
+        ? 'Sign in to your bank on the Plaid page, then come back here within 30 minutes (Plaid 페이지에서 은행에 로그인하고 30분 안에 이 화면으로 돌아오세요)'
+        : 'On the test page choose any bank, then user_good and pass_good. Never type a real password there (연습용 페이지에서 아무 은행이나 고르고 아이디 user_good, 비밀번호 pass_good 을 넣으세요. 진짜 비밀번호는 넣지 마세요)'),
+      h('div', { class: 'btnrow' }, a, btn('Done, check (다 했어요, 확인)', check, { id: 'bank-check', class: 'btn secondary' }), btn('Cancel (취소)', () => { S.link = null; redraw(); }, { class: 'btn secondary' }))));
+    return card;
+  }
+
+  const map = B.readMap(api.settings);
+  const items = st.items || [];
+  if (items.length) {
+    add(h('label', { class: 'field bank-range' }, h('span', { class: 'lbl' }, 'Period (기간)'),
+      h('select', { id: 'bank-range', onchange: (e) => { S.range = e.target.value; } }, B.RANGES.map((r) => h('option', { value: r[0], selected: r[0] === S.range }, r[1])))));
+  }
+  items.forEach((it) => {
+    const test = it.env !== 'production';
+    const box = h('div', { class: 'bank-item', 'data-item': it.id },
+      h('div', { class: 'bank-head' },
+        h('b', null, it.institution, test ? h('span', { class: 'bank-test' }, 'Test (연습용)') : null),
+        it.needsLogin
+          ? btn('Sign in again (다시 로그인)', () => start({ itemId: it.id }), { class: 'btn sm' })
+          : btn('Disconnect (연결 끊기)', () => { S.confirm = it.id; redraw(); }, { class: 'btn danger sm' })));
+    if (S.confirm === it.id) {
+      box.append(h('div', { class: 'bank-link', role: 'alert' },
+        h('p', null, test
+          ? 'Remove the test bank (연습용 은행을 지울까요?)'
+          : 'Transactions already in the ledger stay. Connecting this bank again uses another of the ' + st.max + ' free connections (장부에 들어온 거래는 그대로 남아요. 다시 연결하면 무료 연결 ' + st.max + '개 중 하나를 또 써요)'),
+        h('div', { class: 'btnrow' },
+          btn('Disconnect (연결 끊기)', () => run('Disconnecting… (연결을 끊는 중)', async () => { S.confirm = ''; S.st = await B.call('bankRemove', { itemId: it.id }); }), { class: 'btn danger', id: 'bank-remove-yes' }),
+          btn('Keep it (그대로 두기)', () => { S.confirm = ''; redraw(); }, { class: 'btn secondary' }))));
+    }
+    (it.accounts || []).forEach((a) => box.append(accountRow(it, a, test)));
+    if (!(it.accounts || []).length) box.append(h('p', { class: 'hint' }, 'The bank has not sent its account list yet (은행이 아직 계좌 목록을 보내지 않았어요)'));
+    add(box);
+  });
+
+  function accountRow(it, a, test) {
+    const saved = map[a.id] || {};
+    const known = (id) => id && api.accounts.some((x) => String(x.account_id) === String(id));
+    const cur = S.pick[a.id] !== undefined ? S.pick[a.id] : known(saved.acct) ? String(saved.acct) : B.suggest(a, api.accounts);
+    const title = a.name + (a.mask ? ' ••' + a.mask : '');
+    const sel = h('select', { class: 'bank-acct', 'aria-label': title + ' — Ledger account (장부 계좌)', onchange: (e) => { S.pick[a.id] = e.target.value; redraw(); } },
+      h('option', { value: '' }, 'Choose the ledger account… (장부 계좌 고르기)'),
+      api.accounts.map((x) => h('option', { value: x.account_id, selected: String(x.account_id) === cur }, Lg.accLabel(x))));
+    const get = () => run('Reading from the bank… (은행에서 읽는 중)', async () => {
+      const r = B.range(S.range, cur, test ? [] : api.stmtLines, Lg.todayStr());
+      const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
+      S.busy = '';
+      api.onLines({ lines: d.lines, waiting: d.waiting, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
+    });
+    return h('div', { class: 'bank-row' },
+      h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, title), sel),
+      btn('Get transactions (거래 가져오기)', get, { class: 'btn sm bank-get', disabled: !!S.busy || !cur || it.needsLogin }));
+  }
+
+  const real = st.ready.production, room = st.used < st.max;
+  if (!real && !st.ready.sandbox) add(h('p', { class: 'hint' }, 'Plaid keys are missing in Apps Script (Apps Script 에 Plaid 키가 없어요)'));
+  add(h('div', { class: 'btnrow' },
+    st.ready.sandbox && !items.some((i) => i.env !== 'production') ? btn('Try with a test bank (연습용 은행으로 시험)', () => start({ env: 'sandbox' }), { id: 'bank-test', class: 'btn secondary' }) : null,
+    real ? btn('Connect a bank (은행 연결하기)', () => start({ env: 'production' }), { id: 'bank-add', class: 'btn', disabled: !!S.busy || !room }) : null));
+  if (real) add(h('p', { class: 'hint', id: 'bank-used' }, 'Free connections used: ' + st.used + ' of ' + st.max + '. Do not connect the same bank login twice (무료 연결 ' + st.max + '개 중 ' + st.used + '개를 썼어요. 같은 은행 로그인을 두 번 연결하지 마세요)'));
+  return card;
+}

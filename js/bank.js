@@ -1,0 +1,71 @@
+// 은행 연결(Plaid) — 서버(apps-script/BankApi.gs) 호출과 계산. 화면은 bankui.js.
+// 은행 비밀번호와 연결 토큰은 이 앱에 오지 않습니다. 로그인은 Plaid 페이지에서 하고, 토큰은 서버에만 있습니다.
+import { CONFIG } from './config.js';
+import { getToken } from './auth.js';
+import * as M from './meta.js';
+import * as Lg from './ledger.js';
+import { last4List } from './receipts.js';
+
+export const MAP_KEY = 'meta.bank';   // { 은행 계좌 id: { acct: 장부 계좌 id, flip: 부호 반대로 } }
+export const OVERLAP_DAYS = 7;        // 마지막으로 가져온 날보다 이만큼 앞에서부터 다시 읽기 (늦게 확정된 거래를 놓치지 않게. 이미 있는 건 중복으로 제외)
+export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)']];
+
+const MSG = {
+  auth: 'Your sign-in expired. Sign in again at the top (로그인이 만료됐어요. 위쪽 로그인 버튼을 다시 눌러 주세요)',
+  denied: 'This Google account is not allowed. Add it to BANK_ALLOWED_EMAILS in Apps Script (허용되지 않은 계정이에요. Apps Script 의 BANK_ALLOWED_EMAILS 에 이메일을 넣어 주세요)',
+  wait: 'The bank is still preparing your transactions. Try again in a few minutes (은행이 거래를 준비하고 있어요. 몇 분 뒤에 다시 눌러 주세요)',
+  login: 'The bank wants you to sign in again (은행이 다시 로그인하라고 해요. 「다시 로그인」을 눌러 주세요)',
+  limit: 'All trial connections are used (무료 연결을 모두 썼어요)',
+  rate: 'Too many requests. Try again in a minute (요청이 많아요. 1분 뒤에 다시 눌러 주세요)',
+  setup: 'The server does not have the bank code yet (서버에 은행 연결 코드가 아직 없어요)'
+};
+
+export async function call(action, body, fetchFn) {
+  const fail = (code, detail) => { const e = new Error(MSG[code] || detail || 'Server error (서버 오류)'); e.code = code; throw e; };
+  const token = getToken();
+  if (!token) fail('auth');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 60000);
+  let data;
+  try {
+    const res = await (fetchFn || fetch)(CONFIG.RECEIPT_API_URL, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(Object.assign({}, body, { action, token })), signal: ctl.signal
+    });
+    data = await res.json();
+  } catch (e) {
+    fail('offline', 'Could not reach the server. Check the connection and try again (서버에 연결하지 못했어요. 인터넷을 확인하고 다시 눌러 주세요)');
+  } finally { clearTimeout(timer); }
+  if (!data || data.bank !== true) fail('setup');            // BankApi.gs 가 아니라 예전 코드가 대답함
+  if (data.ok !== true) fail(data.code || 'server', data.error);
+  return data;
+}
+
+/** 은행 계좌 → 장부 계좌 짝 */
+export function readMap(settings) {
+  const m = M.readJson(settings, MAP_KEY, {});
+  return m && typeof m === 'object' && !Array.isArray(m) ? m : {};
+}
+export function mapRow(settings, bankAccId, patch, now) {
+  const m = readMap(settings);
+  m[bankAccId] = Object.assign({}, m[bankAccId], patch);
+  return M.metaRow(settings, MAP_KEY, m, 'bank', now);
+}
+/** 카드·계좌 끝 4자리가 하나만 맞으면 그 계좌를 미리 골라 둡니다 (저장은 가져올 때) */
+export function suggest(bankAcc, accounts) {
+  const mask = String((bankAcc && bankAcc.mask) || '');
+  if (!/^\d{4}$/.test(mask)) return '';
+  const hit = (accounts || []).filter((a) => Lg.isMoneyAccount(a) && last4List(a.last4).indexOf(mask) >= 0);
+  return hit.length === 1 ? String(hit[0].account_id) : '';
+}
+
+const shift = (iso, days) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); };
+/** 읽어 올 기간. auto = 이 계좌의 마지막 명세서 줄 − 7일부터 (없으면 30일), 최대 180일 */
+export function range(kind, accountId, stmtLines, today) {
+  const oldest = shift(today, -180);
+  if (kind !== 'auto') return { start: shift(today, -Number(kind)), end: today };
+  const last = (stmtLines || []).filter((s) => String(s.account_id) === String(accountId) && !Lg.truthy(s.deleted) && /^\d{4}-\d{2}-\d{2}$/.test(String(s.date)) && s.date <= today)
+    .reduce((m, s) => (s.date > m ? s.date : m), '');
+  const start = last ? shift(last, -OVERLAP_DAYS) : shift(today, -30);
+  return { start: start < oldest ? oldest : start, end: today };
+}

@@ -7,11 +7,15 @@ import { openRemember } from './rememberui.js';
 import { SOURCE_LABEL, askAI } from './categorize.js';
 import { CONFIG } from './config.js';
 import * as R from './receipts.js';
+import * as B from './bank.js';
+import { bankCard } from './bankui.js';
 
 // 화면이 바뀌어도 작업 중이던 내용을 유지합니다.
 const S = {
   accountId: '', fileName: '', kind: '', rows: [], profile: null, profileFrom: '', promptYear: String(new Date().getFullYear()),
   parsed: null, preview: [], busy: false, error: '', libs: null, done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '',
+  bank: null,     // 은행에서 받아 온 거래 { lines, waiting, test(연습용), bankAccId, name }
+  live: null,     // 지금 화면에 붙어 있는 draw (기다리는 동안 화면이 새로 그려져도 결과가 제자리에 나오게)
   pending: null   // 거래 탭의 Screenshot 버튼에서 넘어온, 아직 안 읽은 스크린샷
 };
 
@@ -26,7 +30,7 @@ export function queueShots(files, accountId) {
 }
 
 export function reset() {
-  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null });
+  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null });
 }
 
 export function resetIfDone() { if (S.done) reset(); }
@@ -39,18 +43,30 @@ export function render(api) {
   const { h, fmt } = api;
   const root = h('div', { id: 'import-root' });
   if (S.pending && S.accountId && !api.accMap.has(String(S.accountId))) S.accountId = '';
+  S.live = { draw, showBank };
   draw();
   if (S.pending && S.accountId) { const fs = S.pending; S.pending = null; onImages(fs); }
   return root;
 
   function draw() {
+    if (S.live && S.live.draw !== draw) { S.live.draw(); return; }   // 이 화면은 이미 새로 그려짐
     root.replaceChildren();
     if (S.done) { root.append(doneCard()); return; }
-    root.append(pickCard());
+    if (S.kind !== 'BANK') root.append(bankCard({
+      h, toast: api.toast, accounts: moneyAccounts(), settings: api.data.settings, stmtLines: api.data.stmtLines,
+      redraw: () => S.live.draw(), onLines: (b) => S.live.showBank(b)
+    }), pickCard());
     if (S.error) root.append(h('div', { class: 'err', role: 'alert', id: 'imp-err' }, S.error));
     if (S.parsed) {
-      root.append(...(S.kind === 'IMAGE' ? [] : [layoutCard()]), reviewCard());
+      root.append(...(S.kind === 'IMAGE' || S.kind === 'BANK' ? [] : [layoutCard()]), reviewCard());
     }
+  }
+
+  // 은행에서 받아 온 거래 → 다른 가져오기와 같은 미리보기
+  function showBank(b) {
+    reset();
+    S.bank = b; S.kind = 'BANK'; S.fileName = b.name; S.accountId = b.accountId; S.imgFlip = !!b.flip;
+    reparse();
   }
 
   function moneyAccounts() { return api.accounts.filter(Lg.isMoneyAccount); }
@@ -137,10 +153,12 @@ export function render(api) {
   function reparse() {
     S.error = '';
     const image = S.kind === 'IMAGE';
-    const parsed = image ? L.linesFromImages(S.imgRaw, { flip: S.imgFlip }) : L.applyProfile(S.rows, S.profile, { filename: S.fileName, promptYear: S.promptYear });
+    const bank = S.kind === 'BANK';
+    const parsed = bank ? L.linesFromBank(S.bank.lines, { flip: S.imgFlip }) : image ? L.linesFromImages(S.imgRaw, { flip: S.imgFlip }) : L.applyProfile(S.rows, S.profile, { filename: S.fileName, promptYear: S.promptYear });
     S.parsed = parsed;
     S.preview = L.buildPreview(parsed.lines, {
-      accountId: S.accountId, accMap: api.accMap, accounts: api.accounts, rules: api.data.rules, items: api.items, stmtLines: api.data.stmtLines, loose: image
+      accountId: S.accountId, accMap: api.accMap, accounts: api.accounts, rules: api.data.rules, 
+      items: bank && S.bank.test ? [] : api.items, stmtLines: bank && S.bank.test ? [] : api.data.stmtLines, loose: image, bank
     });
     draw();
   }
@@ -203,11 +221,16 @@ export function render(api) {
   function reviewCard() {
     const parsed = S.parsed;
     const wrap = h('div', { id: 'imp-review' });
+    if (S.kind === 'BANK') wrap.append(bankHead());
     if (parsed.needYear) {
       wrap.append(h('div', { class: 'card' },
         h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'Year for dates without a year (연도가 없는 날짜의 연도)'),
           h('input', { type: 'text', id: 'imp-year', inputmode: 'numeric', value: S.promptYear, onchange: (e) => { S.promptYear = e.target.value; if (S.profile.year_source === 'COLUMN') S.profile.year_source = 'PROMPT'; reparse(); } })),
         h('div', { class: 'muted small' }, 'Tip: a file name like TD_2025_01.csv sets the year automatically (파일 이름에 2025_01 이 있으면 자동 인식).')));
+    }
+    if (!parsed.lines.length && S.kind === 'BANK') {
+      wrap.append(skippedNote() || '', h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'btn secondary', id: 'imp-back', onclick: () => { reset(); draw(); } }, 'Back (돌아가기)')));
+      return wrap;
     }
     if (!parsed.lines.length) {
       wrap.append(h('div', { class: 'card muted' }, 'No lines could be read yet (읽힌 줄이 없습니다). Adjust the column layout above (위의 열 설정을 조정하세요).'),
@@ -216,7 +239,7 @@ export function render(api) {
     }
     const t = L.previewTotals(S.preview);
     const flipBox = h('label', { class: 'check' },
-      h('input', { type: 'checkbox', id: 'imp-flip', checked: S.kind === 'IMAGE' ? S.imgFlip : Lg.truthy(S.profile.sign_flip), onchange: (e) => { if (S.kind === 'IMAGE') S.imgFlip = e.target.checked; else S.profile.sign_flip = e.target.checked; reparse(); } }),
+      h('input', { type: 'checkbox', id: 'imp-flip', checked: S.kind === 'IMAGE' || S.kind === 'BANK' ? S.imgFlip : Lg.truthy(S.profile.sign_flip), onchange: (e) => { if (S.kind === 'IMAGE' || S.kind === 'BANK') S.imgFlip = e.target.checked; else S.profile.sign_flip = e.target.checked; reparse(); } }),
       h('span', null, 'Flip sign (부호 반대로) — use if purchases show as ↑ in (사용 내역이 ↑ 로 보이면 체크)'));
     wrap.append(
       h('div', { class: 'summary' },
@@ -224,7 +247,7 @@ export function render(api) {
         stat('In (들어온 돈)', '↑ ' + fmt(t.inn), 'in'),
         stat('Lines (줄)', t.count + (t.dups ? ' · dup ' + t.dups : ''), '')),
       flipBox,
-      h('div', { class: 'note', id: 'imp-sum' }, 'New (신규) ' + t.news + ' · Linked to existing (기존 거래와 연결) ' + t.matched + ' · Skipped (제외) ' + t.skipped),
+      h('div', { class: 'note', id: 'imp-sum' }, sumText(t)),
       h('div', { class: 'note', id: 'imp-auto' }, autoSummary()),
       aiBox() || '',
       skippedNote() || '');
@@ -235,17 +258,29 @@ export function render(api) {
     wrap.append(list);
     wrap.append(h('div', { class: 'err', id: 'imp-commit-err', role: 'alert' }),
       h('div', { class: 'btnrow' },
-        h('button', { type: 'button', class: 'btn', id: 'imp-commit', disabled: t.news + t.matched === 0, onclick: onCommit },
+        h('button', { type: 'button', class: 'btn', id: 'imp-commit', disabled: t.news + t.matched === 0 || isTest(), onclick: onCommit },
           'Import ' + (t.news + t.matched) + ' line(s) (' + (t.news + t.matched) + '건 가져오기)'),
         h('button', { type: 'button', class: 'btn secondary', onclick: () => { reset(); draw(); } }, 'Cancel (취소)')));
     return wrap;
   }
 
+  function isTest() { return !!(S.bank && S.bank.test); }
+  function bankHead() {
+    const n = S.parsed.lines.length;
+    return h('div', { class: 'card', id: 'imp-bank-head' },
+      h('div', { class: 'row-title' }, S.bank.name),
+      h('div', { class: 'row-sub' }, n ? n + ' transactions read (거래 ' + n + '건을 읽었어요)' : 'Nothing posted in this period (이 기간에 확정된 거래가 없어요)'),
+      S.bank.waiting ? h('div', { class: 'note' }, S.bank.waiting + ' still pending at the bank, they come next time (아직 확정되지 않은 ' + S.bank.waiting + '건은 다음에 들어와요)') : null,
+      isTest() ? h('div', { class: 'note', id: 'imp-test' }, 'Test bank: made-up transactions, nothing can be saved (연습용 은행이에요. 가짜 거래라 장부에 저장되지 않아요)') : null);
+  }
+
+  function sumText(t) { return 'New ' + t.news + ' · Linked to existing ' + t.matched + ' · Skipped ' + t.skipped + ' (신규 ' + t.news + ' · 기존 거래와 연결 ' + t.matched + ' · 제외 ' + t.skipped + ')'; }
   function pending() { return S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID && !r.touched); }
   function autoSummary() {
     const nw = S.preview.filter((r) => r.action === 'NEW');
     const auto = nw.filter((r) => r.source && !r.touched).length;
-    return 'Auto-categorized (자동 분류) ' + auto + ' · Needs your pick (직접 선택 필요) ' + pending().length;
+    const left = pending().length;
+    return 'Auto-categorized ' + auto + ' · Needs your pick ' + left + ' (자동 분류 ' + auto + ' · 직접 선택 필요 ' + left + ')';
   }
   function aiBox() {
     const left = pending();
@@ -283,9 +318,8 @@ export function render(api) {
     const sk = (S.parsed && S.parsed.skipped) || [];
     if (!sk.length) return null;
     const bal = sk.filter((x) => /balance/.test(x.reason)).length;
-    const other = sk.length - bal;
     return h('details', { class: 'note', id: 'imp-skipped' },
-      h('summary', null, 'Ignored rows (무시된 줄): ' + sk.length + (bal ? ' — balance ' + bal : '') + (other ? ', other ' + other : '')),
+      h('summary', null, 'Ignored rows: ' + sk.length + ' (무시된 줄 ' + sk.length + '개' + (bal ? ', 그중 잔액 줄 ' + bal + '개' : '') + ')'),
       sk.slice(0, 40).map((x) => h('div', { class: 'rawrow' }, '#' + (x.idx + 1) + ' ' + x.reason + ': ' + String(x.text).slice(0, 70))));
   }
 
@@ -369,12 +403,13 @@ export function render(api) {
   function refreshSummaryOnly() {
     const t = L.previewTotals(S.preview);
     const sum = root.querySelector('#imp-sum');
-    if (sum) sum.textContent = 'New (신규) ' + t.news + ' · Linked to existing (기존 거래와 연결) ' + t.matched + ' · Skipped (제외) ' + t.skipped;
+    if (sum) sum.textContent = sumText(t);
     const b = root.querySelector('#imp-commit');
-    if (b) { b.disabled = t.news + t.matched === 0; b.textContent = 'Import ' + (t.news + t.matched) + ' line(s) (' + (t.news + t.matched) + '건 가져오기)'; }
+    if (b) { b.disabled = t.news + t.matched === 0 || isTest(); b.textContent = 'Import ' + (t.news + t.matched) + ' line(s) (' + (t.news + t.matched) + '건 가져오기)'; }
   }
 
   async function onCommit() {
+    if (isTest()) return;
     const errEl = root.querySelector('#imp-commit-err');
     const btn = root.querySelector('#imp-commit');
     const bad = S.preview.find((r) => r.action === 'NEW' && !api.accMap.has(String(r.target)));
@@ -382,12 +417,14 @@ export function render(api) {
     btn.disabled = true;
     try {
       // 저장할 열 설정에는 실제로 쓴 연도 방식을 기록
-      const prof = S.kind === 'IMAGE' ? null : Object.assign({}, S.profile);
+      const prof = S.kind === 'IMAGE' || S.kind === 'BANK' ? null : Object.assign({}, S.profile);
       if (prof && S.parsed.lines.length && L.yearHintFromName(S.fileName) && prof.year_source !== 'COLUMN') prof.year_source = 'FILENAME';
       const rec = L.buildRecords(S.preview, {
         accountId: S.accountId, accMap: api.accMap, rules: api.data.rules, profile: prof, now: Lg.nowIso()
       });
-      await sync.saveBatch(rec.puts, ['Postings', 'Transactions', 'StatementLines', 'Rules', 'ImportProfiles']);
+      // 이 은행 계좌가 장부의 어느 계좌인지, 부호를 뒤집었는지 기억 (다른 기기에서도 같이 씀)
+      if (S.bank) rec.puts.Settings = [B.mapRow(api.data.settings, S.bank.bankAccId, { acct: String(S.accountId), flip: !!S.imgFlip }, Lg.nowIso())];
+      await sync.saveBatch(rec.puts, ['Postings', 'Transactions', 'StatementLines', 'Rules', 'ImportProfiles', 'Settings']);
       const dates = S.preview.filter((r) => r.action !== 'SKIP').map((r) => r.line.date).sort();
       S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length };
       await api.reload();
@@ -402,7 +439,7 @@ export function render(api) {
   function doneCard() {
     const d = S.done;
     return h('div', { class: 'card center', id: 'imp-done' },
-      h('p', null, 'Imported (가져오기 완료): ' + d.counts.created + ' new (신규), ' + d.counts.matched + ' linked (연결), ' + d.counts.skipped + ' skipped (제외)'),
+      h('p', null, 'Imported: ' + d.counts.created + ' new, ' + d.counts.matched + ' linked, ' + d.counts.skipped + ' skipped (가져오기 완료: 신규 ' + d.counts.created + ', 연결 ' + d.counts.matched + ', 제외 ' + d.counts.skipped + ')'),
       d.review ? h('p', { class: 'muted' }, d.review + ' line(s) are Uncategorized (미분류 ' + d.review + '건) — search "Uncategorized" in Transactions to fix (거래 탭에서 검색해 고치세요).') : null,
       h('div', { class: 'btnrow' },
         h('button', { type: 'button', class: 'btn', id: 'imp-view', onclick: () => { const m = d.month; reset(); api.goToTxns(m); } }, 'View transactions (거래 보기)'),

@@ -406,10 +406,11 @@ const centsOf = (n) => Math.round(Math.abs(n) * 100) * (n < 0 ? -1 : 1);
 
 // 같은 날짜·금액 줄이 파일 안에 여러 개여도 번호(#n)로 구분합니다.
 // 이미 가져온 줄과 키가 같고 설명 앞부분도 같으면 중복입니다.
-export function assignKeys(accountId, lines, existing) {
+// reserved = 이미 다른 줄과 짝이 정해진 키들 (중복으로 보지 않고 번호만 건너뜀)
+export function assignKeys(accountId, lines, existing, reserved) {
   const have = new Map();
   existing.forEach((e) => { have.set(String(e.dedupe_key), prefixOf(e.description_raw)); });
-  const used = new Set();
+  const used = new Set(reserved || []);
   lines.forEach((ln) => {
     const base = accountId + '|' + ln.date + '|' + centsOf(ln.amount);
     const pre = prefixOf(ln.description);
@@ -542,6 +543,31 @@ export function linesFromImages(results, opts) {
   return out;
 }
 
+// ───────── 은행 연결(Plaid) ─────────
+
+/**
+ * 서버가 은행에서 받아 온 거래 → 가져오기 줄.
+ * rows = [{ id, date, description, amount(나간 돈 + : 앱과 같은 규칙), currency }], opts = { flip }
+ * CAD 가 아닌 줄은 환율이 없어 그대로 넣으면 금액이 틀리므로 건너뛰고 이유를 보여 줍니다.
+ */
+export function linesFromBank(rows, opts) {
+  const flip = !!(opts && opts.flip);
+  const out = { lines: [], skipped: [], needYear: false, year: null };
+  (rows || []).forEach((r, idx) => {
+    const amount = L.round(Number(r.amount), 2);
+    const description = String(r.description || '').replace(/\s+/g, ' ').trim();
+    const text = [r.date, description, r.amount, r.currency].join(' ');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(r.date || ''))) { out.skipped.push({ idx, reason: 'no date (날짜 없음)', text }); return; }
+    if (!Number.isFinite(amount) || amount === 0) { out.skipped.push({ idx, reason: 'no amount (금액 없음)', text }); return; }
+    if (r.currency !== 'CAD') { out.skipped.push({ idx, reason: 'not in CAD, add it by hand (CAD 가 아니라서 직접 입력하세요)', text }); return; }
+    out.lines.push({
+      idx, bankId: String(r.id || ''), date: r.date, description, merchant: cleanMerchant(description),
+      amount: flip ? -amount : amount, foreign: foreignHint(description)
+    });
+  });
+  return out;
+}
+
 // ───────── 미리보기 ─────────
 
 // ctx = { accountId, accMap, rules, items, stmtLines }
@@ -549,11 +575,30 @@ export function buildPreview(parsedLines, ctx) {
   const accountId = String(ctx.accountId);
   const all = (ctx.stmtLines || []).filter((s) => !L.truthy(s.deleted));
   const mine = all.filter((s) => String(s.account_id) === accountId);
-  assignKeys(accountId, parsedLines, mine);
+  // 은행 연결: 거래 고유번호가 같으면 확실히 같은 거래. 그 기존 줄은 다른 새 줄의 중복 판단에 다시 쓰지 않습니다.
+  const taken = new Set();
+  const byBank = new Map(mine.filter((s) => s.bank_txn_id).map((s) => [String(s.bank_txn_id), s]));
+  const idDup = parsedLines.filter((ln) => ln.bankId && byBank.has(ln.bankId));
+  idDup.forEach((ln) => { taken.add(byBank.get(ln.bankId)); });
+  assignKeys(accountId, parsedLines.filter((ln) => idDup.indexOf(ln) < 0), mine, Array.from(taken, (s) => String(s.dedupe_key)));
+  const keyed = new Map(mine.map((s) => [String(s.dedupe_key), s]));
+  parsedLines.forEach((ln) => { if (ln.dup && keyed.has(ln.dedupe_key)) taken.add(keyed.get(ln.dedupe_key)); });
+  if (idDup.length) {
+    const seen = new Set(mine.map((s) => String(s.dedupe_key)));
+    parsedLines.forEach((ln) => { if (ln.dedupe_key) seen.add(ln.dedupe_key); if (ln.altKey) seen.add(ln.altKey); });
+    idDup.forEach((ln) => {
+      const base = accountId + '|' + ln.date + '|' + centsOf(ln.amount) + '|';
+      let n = 1;
+      while (seen.has(base + n)) n++;
+      seen.add(base + n);
+      Object.assign(ln, { dup: true, dedupe_key: String(byBank.get(ln.bankId).dedupe_key), altKey: base + n });
+    });
+  }
   const claimed = new Set(all.filter((s) => s.matched_txn_id).map((s) => String(s.matched_txn_id) + '|' + s.account_id));
-  // 스크린샷: 이미 가져온 명세서 줄과 금액이 같고 날짜가 ±2일 이내면 (이름이 달라도) 중복으로 보고 제외합니다. 한 줄은 한 번만 소모.
-  if (ctx.loose) {
+  // 스크린샷 · 은행 연결: 이미 가져온 명세서 줄과 금액이 같고 날짜가 ±2일 이내면 (이름이 달라도) 중복으로 보고 제외합니다. 한 줄은 한 번만 소모.
+  if (ctx.loose || ctx.bank) {
     const used = new Set();
+    mine.forEach((e, i) => { if (taken.has(e)) used.add(i); });
     parsedLines.forEach((ln) => {
       if (ln.dup) return;
       let best = -1, bd = 99;
@@ -627,6 +672,7 @@ export function buildRecords(rows, ctx) {
       dedupe_key: key, match_status: '', matched_txn_id: '', match_score: '', rule_id: r.ruleId || '',
       updated_at: now, deleted: false
     };
+    if (ln.bankId) sl.bank_txn_id = ln.bankId;
     if (r.action === 'MATCH' && r.match) {
       const t = r.match.item.txn;
       puts.Transactions.push(Object.assign({}, t, { posted_date: ln.date, statement_line_id: t.statement_line_id || slId, status: 'MATCHED', updated_at: now }));
