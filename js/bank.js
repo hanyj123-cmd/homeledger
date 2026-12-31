@@ -10,7 +10,7 @@ export const MAP_KEY = 'meta.bank';   // { 은행 계좌 id: { acct: 장부 계�
 export const OVERLAP_DAYS = 7;        // 마지막으로 가져온 날보다 이만큼 앞에서부터 다시 읽기 (늦게 확정된 거래를 놓치지 않게. 이미 있는 건 중복으로 제외)
 export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)']];
 
-export const SERVER_VERSION = 2;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
+export const SERVER_VERSION = 3;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
 
 const STEP = [
   [/credentials|username|password/, 'the bank user name and password', '은행 아이디·비밀번호를 넣는 단계'],

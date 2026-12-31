@@ -106,6 +106,25 @@ ok(upd.access_token === TOKEN && !upd.products, 'signing in again reuses the con
 s.plaid['/item/get'] = { item: { error: null } };
 r = s.post({ action: 'bankFinish' });
 ok(r.used === 1 && !r.items[0].needsLogin && r.added.length === 1, 'signed in again, no slot used');
+// 같은 은행에 계좌 추가: 연결을 새로 쓰지 않음
+const ex0 = s.exchanged;
+r = s.post({ action: 'bankLink', itemId: 'it1', accounts: true });
+const more = s.calls[s.calls.length - 1].body;
+ok(r.ok && more.access_token === TOKEN && more.update.account_selection_enabled === true && !more.products, 'adding an account uses the same connection');
+const two = ACCTS.concat([{ account_id: 'pa9', name: 'TD SAVINGS', mask: '7777', type: 'depository' }]);
+s.plaid['/accounts/get'] = { accounts: two };
+s.plaid['/link/token/get'] = { link_sessions: [{ finished_at: 'x', exit: { metadata: { status: 'requires_code' } } }] };
+r = s.post({ action: 'bankFinish' });
+ok(r.added.length === 0 && r.pending === 1 && r.items[0].accounts.length === 1, 'closed without choosing → nothing claimed');
+s.plaid['/link/token/get'] = { link_sessions: [{ finished_at: 'x' }] };
+r = s.post({ action: 'bankFinish' });
+ok(r.fresh.join() === 'pa9' && r.items[0].accounts.length === 2 && r.used === 1 && s.exchanged === ex0, 'new account listed, no slot used');
+// 하루에 한 번은 저절로 목록을 다시 읽음
+s.plaid['/accounts/get'] = { accounts: two.concat([{ account_id: 'pa10', name: 'NEW', mask: '1' }]) };
+ok(s.post({ action: 'bankStatus' }).items[0].accounts.length === 2, 'not read again right away');
+const saved1 = JSON.parse(s.props.get('BANK_ITEM_it1')); saved1.listed = Date.now() - 21 * 3600e3; s.props.set('BANK_ITEM_it1', JSON.stringify(saved1));
+r = s.post({ action: 'bankStatus' });
+ok(r.items[0].accounts.length === 3 && r.used === 1, 'after a day a newly shared account shows up by itself');
 s.props.set('BANK_USED_PRODUCTION', '10');
 ok(s.post({ action: 'bankLink', env: 'production' }).code === 'limit' && s.post({ action: 'bankLink', env: 'sandbox' }).ok, 'limit of 10 for real banks only');
 // 어떤 응답에도 비밀값이 없어야 함

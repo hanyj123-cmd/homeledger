@@ -25,7 +25,7 @@
 
 var BANK_CLIENT_ID_ = '73033444727-eihfhc1s2pnls6uqo677202nl88fpm4i.apps.googleusercontent.com';   // same public id as js/config.js
 var BANK_HOSTS_ = { sandbox: 'https://sandbox.plaid.com', production: 'https://production.plaid.com' };
-var BANK_VERSION_ = 2;                // the app asks for a new paste when this is too old
+var BANK_VERSION_ = 3;                // the app asks for a new paste when this is too old
 var BANK_MAX_ITEMS_ = 10;             // Plaid Trial plan: 10 connections in total, removing one does not free it
 var BANK_DAYS_ = 180;                 // history asked for when a bank is first connected (cannot be changed later)
 var BANK_PENDING_KEY_ = 'BANK_PENDING';
@@ -130,7 +130,22 @@ function bankPublic_(it) {
   return { id: it.id, env: it.env, institution: it.institution || '', accounts: it.accounts || [], needsLogin: !!it.needsLogin, at: it.at, by: it.by || '' };
 }
 
+/** Reads the account list again from Plaid. Returns the accounts that were not there before. */
+function bankRefreshAccounts_(it) {
+  var before = (it.accounts || []).map(function (a) { return a.id; });
+  var list = bankAccounts_(plaid_(it.env, '/accounts/get', { access_token: it.token }).accounts);
+  it.listed = Date.now();
+  if (list.length) it.accounts = list;
+  bankSave_(it);
+  return list.filter(function (a) { return before.indexOf(a.id) < 0; });
+}
+
 function bankStatus_() {
+  // Once a day look whether the bank shares an account that was not there before (no new connection is used)
+  bankItems_().forEach(function (it) {
+    if (it.needsLogin || Date.now() - (it.listed || it.at) < 20 * 3600e3) return;
+    try { bankRefreshAccounts_(it); } catch (e) { it.listed = Date.now(); if (e.code === 'login') it.needsLogin = true; bankSave_(it); }
+  });
   var id = !!bankProps_().getProperty('PLAID_CLIENT_ID');
   return {
     v: BANK_VERSION_,
@@ -139,7 +154,10 @@ function bankStatus_() {
   };
 }
 
-/** Starts a bank sign-in and returns the address of Plaid's page. With itemId: signs in again to the same connection (uses no new slot). */
+/**
+ * Starts a bank sign-in and returns the address of Plaid's page.
+ * With itemId: the same connection again (uses no new slot), to sign in once more or, with accounts: true, to choose which accounts are shared.
+ */
 function bankLink_(p, who) {
   var env = p.env === 'production' ? 'production' : 'sandbox';
   var body = {
@@ -150,6 +168,7 @@ function bankLink_(p, who) {
   if (p.itemId) {
     var it = bankItem_(p.itemId);
     env = it.env; itemId = it.id; body.access_token = it.token;
+    if (p.accounts) body.update = { account_selection_enabled: true };
   } else {
     if (env === 'production' && bankUsed_() >= BANK_MAX_ITEMS_) throw bankError_('limit', 'All ' + BANK_MAX_ITEMS_ + ' trial connections are used');
     body.products = ['transactions'];
@@ -159,7 +178,7 @@ function bankLink_(p, who) {
   if (!r.hosted_link_url) throw bankError_('server', 'Plaid did not return a sign-in page');
   bankLocked_(function () {
     var list = bankPending_();
-    list.push({ t: r.link_token, env: env, itemId: itemId, at: Date.now() });
+    list.push({ t: r.link_token, env: env, itemId: itemId, accounts: !!(itemId && p.accounts), at: Date.now() });
     bankProps_().setProperty(BANK_PENDING_KEY_, JSON.stringify(list.slice(-10)));
   });
   return { url: r.hosted_link_url, env: env };
@@ -172,10 +191,10 @@ function bankLink_(p, who) {
  */
 function bankFinish_(who) {
   return bankLocked_(function () {
-    var added = [], errors = [], keep = [], attempts = [];
+    var added = [], errors = [], keep = [], attempts = [], fresh = [], asked = false;
     bankPending_().forEach(function (w) {
       var age = Date.now() - w.at;
-      var got, sessions, ended = false, results = [];
+      var got, sessions, ended = false, success = false, results = [];
       try { got = plaid_(w.env, '/link/token/get', { link_token: w.t }); } catch (e) {
         if (age < 6 * 3600e3 && e.plaid !== 'INVALID_LINK_TOKEN') keep.push(w);
         errors.push(String(e.message));
@@ -183,7 +202,7 @@ function bankFinish_(who) {
       }
       sessions = got.link_sessions || [];
       sessions.forEach(function (s) {
-        if (s.finished_at) ended = true;
+        if (s.finished_at) { ended = true; if (!s.exit && !s.on_exit) success = true; }
         var got1 = ((s.results || {}).item_add_results || []).filter(function (r) { return r && r.public_token; });
         if (!got1.length && s.on_success && s.on_success.public_token) got1 = [{ public_token: s.on_success.public_token, institution: (s.on_success.metadata || {}).institution }];
         results = results.concat(got1);
@@ -194,7 +213,11 @@ function bankFinish_(who) {
           var state = plaid_(it.env, '/item/get', { access_token: it.token });
           it.needsLogin = !!(state.item && state.item.error);
           bankSave_(it);
-          if (ended && !it.needsLogin) added.push(it.id);
+          if (success && !it.needsLogin) {
+            if (w.accounts) asked = true;
+            fresh = fresh.concat(bankRefreshAccounts_(it).map(function (a) { return a.id; }));
+            added.push(it.id);
+          }
           else if (age < 2100e3) { keep.push(w); attempts.push(bankAttempt_(w, sessions)); }
         } catch (e2) { errors.push(String(e2.message)); }
         return;
@@ -213,7 +236,7 @@ function bankFinish_(who) {
     });
     bankProps_().setProperty(BANK_PENDING_KEY_, JSON.stringify(keep));
     var out = bankStatus_();
-    out.added = added; out.errors = errors; out.attempts = attempts;
+    out.added = added; out.errors = errors; out.attempts = attempts; out.fresh = fresh; out.askedAccounts = asked;
     return out;
   });
 }

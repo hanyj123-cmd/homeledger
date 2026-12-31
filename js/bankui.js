@@ -27,7 +27,13 @@ const load = () => run('Checking… (확인 중)', async () => {
 });
 async function finish() {
   S.st = await B.call('bankFinish');
-  if (S.st.added.length) { S.link = null; S.msg = 'Connected (연결됐어요)'; }
+  const fresh = (S.st.fresh || []).length;
+  if (S.st.added.length) {
+    S.link = null;
+    S.msg = fresh ? fresh + ' new account(s) added. Choose the ledger account below (새 계좌 ' + fresh + '개가 추가됐어요. 아래에서 장부 계좌를 골라 주세요)'
+      : S.st.askedAccounts ? 'No new account was shared. Check that you ticked it on the Plaid page (새로 추가된 계좌가 없어요. Plaid 페이지에서 새 계좌에 체크했는지 확인해 주세요)'
+        : 'Connected (연결됐어요)';
+  }
   else if (S.st.attempts && S.st.attempts.length) S.msg = B.attemptText(S.st.attempts[S.st.attempts.length - 1]);
   if (S.st.errors.length) S.err = S.st.errors[0];
 }
@@ -35,7 +41,7 @@ const check = () => run('Checking the connection… (연결을 확인하는 중)
   await finish();
   if (!S.st.added.length && !S.st.errors.length && !S.msg) S.msg = 'Not finished yet. Complete the bank sign-in, then check again (아직 끝나지 않았어요. 은행 로그인을 마친 뒤 다시 확인해 주세요)';
 });
-const start = (body) => run('Preparing the sign-in page… (로그인 페이지 준비 중)', async () => { S.link = await B.call('bankLink', body); });
+const start = (body) => run('Preparing the sign-in page… (로그인 페이지 준비 중)', async () => { S.link = Object.assign(await B.call('bankLink', body), { accounts: !!body.accounts }); });
 
 // 은행 로그인 페이지에 다녀오면 저절로 확인
 function watch() {
@@ -69,6 +75,7 @@ export function bankCard(api) {
     const real = S.link.env === 'production';
     const a = h('a', { class: 'btn', id: 'bank-open', href: S.link.url, target: '_blank', rel: 'noopener noreferrer', onclick: () => { S.link.opened = true; } }, 'Open the bank sign-in page (은행 로그인 페이지 열기)');
     add(h('div', { class: 'bank-link', id: 'bank-link' },
+      S.link.accounts ? h('p', { id: 'bank-link-acc' }, 'Tick the new account on the Plaid page and leave the others ticked. An account you untick is no longer read (Plaid 페이지에서 새 계좌에 체크하고, 이미 체크된 계좌는 그대로 두세요. 체크를 풀면 그 계좌는 더 이상 가져오지 않아요)') : null,
       h('p', null, real
         ? 'Sign in to your bank on the Plaid page, then come back here within 30 minutes (Plaid 페이지에서 은행에 로그인하고 30분 안에 이 화면으로 돌아오세요)'
         : 'On the test page choose any bank, then user_good and pass_good. Never type a real password there (연습용 페이지에서 아무 은행이나 고르고 아이디 user_good, 비밀번호 pass_good 을 넣으세요. 진짜 비밀번호는 넣지 마세요)'),
@@ -111,6 +118,7 @@ export function bankCard(api) {
     }
     (it.accounts || []).forEach((a) => box.append(accountRow(it, a, test)));
     if (!(it.accounts || []).length) box.append(h('p', { class: 'hint' }, 'The bank has not sent its account list yet (은행이 아직 계좌 목록을 보내지 않았어요)'));
+    if (!it.needsLogin && (st.v || 1) >= 3) box.append(btn('Add an account from this bank (이 은행 계좌 추가)', () => start({ itemId: it.id, accounts: true }), { class: 'btn secondary sm bank-more' }));
     add(box);
   });
 

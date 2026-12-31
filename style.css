@@ -2589,3 +2589,5 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 #bank-relogin span:first-of-type { flex: none; }
 .bank-all { margin: 0 0 4px; }
 #imp-old > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+.bank-more { margin: 4px 0 10px; }
+.bank-link p + p { margin-top: 8px; }
