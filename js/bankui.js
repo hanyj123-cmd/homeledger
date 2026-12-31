@@ -28,11 +28,12 @@ const load = () => run('Checking… (확인 중)', async () => {
 async function finish() {
   S.st = await B.call('bankFinish');
   if (S.st.added.length) { S.link = null; S.msg = 'Connected (연결됐어요)'; }
+  else if (S.st.attempts && S.st.attempts.length) S.msg = B.attemptText(S.st.attempts[S.st.attempts.length - 1]);
   if (S.st.errors.length) S.err = S.st.errors[0];
 }
 const check = () => run('Checking the connection… (연결을 확인하는 중)', async () => {
   await finish();
-  if (!S.st.added.length && !S.st.errors.length) S.msg = 'Not finished yet. Complete the bank sign-in, then check again (아직 끝나지 않았어요. 은행 로그인을 마친 뒤 다시 확인해 주세요)';
+  if (!S.st.added.length && !S.st.errors.length && !S.msg) S.msg = 'Not finished yet. Complete the bank sign-in, then check again (아직 끝나지 않았어요. 은행 로그인을 마친 뒤 다시 확인해 주세요)';
 });
 const start = (body) => run('Preparing the sign-in page… (로그인 페이지 준비 중)', async () => { S.link = await B.call('bankLink', body); });
 
@@ -75,6 +76,7 @@ export function bankCard(api) {
     return card;
   }
 
+  if ((st.v || 1) < B.SERVER_VERSION) add(h('p', { class: 'err', id: 'bank-old' }, 'BankApi.gs in Apps Script is an older copy. Paste the new one and deploy a new version (Apps Script 의 BankApi.gs 가 예전 코드예요. 새 코드로 바꾸고 새 버전으로 배포해 주세요)'));
   const map = B.readMap(api.settings);
   const items = st.items || [];
   if (items.length) {
@@ -126,7 +128,8 @@ export function bankCard(api) {
   if (!real && !st.ready.sandbox) add(h('p', { class: 'hint' }, 'Plaid keys are missing in Apps Script (Apps Script 에 Plaid 키가 없어요)'));
   add(h('div', { class: 'btnrow' },
     st.ready.sandbox && !items.some((i) => i.env !== 'production') ? btn('Try with a test bank (연습용 은행으로 시험)', () => start({ env: 'sandbox' }), { id: 'bank-test', class: 'btn secondary' }) : null,
-    real ? btn('Connect a bank (은행 연결하기)', () => start({ env: 'production' }), { id: 'bank-add', class: 'btn', disabled: !!S.busy || !room }) : null));
+    real ? btn('Connect a bank (은행 연결하기)', () => start({ env: 'production' }), { id: 'bank-add', class: 'btn', disabled: !!S.busy || !room }) : null,
+    btn('Refresh (새로고침)', load, { id: 'bank-refresh', class: 'btn secondary' })));
   if (real) add(h('p', { class: 'hint', id: 'bank-used' }, 'Free connections used: ' + st.used + ' of ' + st.max + '. Do not connect the same bank login twice (무료 연결 ' + st.max + '개 중 ' + st.used + '개를 썼어요. 같은 은행 로그인을 두 번 연결하지 마세요)'));
   return card;
 }

@@ -60,6 +60,29 @@ r = s.post({ action: 'bankFinish' });
 ok(r.added.join() === 'it1' && r.used === 1 && r.items[0].institution === 'TD Canada Trust' && r.items[0].accounts[0].mask === '1234', 'finished → saved');
 r = s.post({ action: 'bankFinish' });
 ok(s.exchanged === 1 && r.used === 1 && r.pending === 0, 'second call does not exchange again');
+// 로그인 페이지를 닫았다가 같은 페이지를 다시 열어 끝낸 경우 (v0.39.0 은 여기서 연결을 잃어버렸음)
+const s3 = server();
+const good = s.plaid['/link/token/get'];
+s3.plaid = Object.assign({}, s.plaid, { '/link/token/get': { link_sessions: [{ started_at: '1', finished_at: 'x', exit: { metadata: { status: 'requires_code', institution: { name: 'TD' } }, error: null } }] } });
+s3.post({ action: 'bankLink', env: 'production' });
+r = s3.post({ action: 'bankFinish' });
+ok(r.pending === 1 && r.attempts[0].state === 'closed' && /인증번호/.test(B.attemptText(r.attempts[0])), 'closed page: kept, with the step it stopped at');
+s3.plaid['/link/token/get'] = { link_sessions: [{ started_at: '1', finished_at: 'x', exit: {} }, { started_at: '2', finished_at: 'y', results: good.link_sessions[0].results }] };
+r = s3.post({ action: 'bankFinish' });
+ok(r.added.length === 1 && r.items.length === 1 && r.pending === 0, 'second try on the same page is connected');
+// 예전 형식(on_success)으로 와도 연결
+const s4 = server();
+s4.plaid = Object.assign({}, s.plaid, { '/link/token/get': { link_sessions: [{ finished_at: 'x', on_success: { public_token: 'pt', metadata: { institution: { name: 'RBC' } } } }] } });
+s4.post({ action: 'bankLink', env: 'sandbox' });
+ok(s4.post({ action: 'bankFinish' }).items[0].institution === 'RBC', 'older answer format');
+// Plaid 가 잠깐 실패해도 기다리던 연결을 버리지 않음
+const s5 = server();
+s5.plaid = Object.assign({}, s.plaid, { '/link/token/get': { error_code: 'INTERNAL_SERVER_ERROR' } });
+s5.post({ action: 'bankLink', env: 'production' });
+r = s5.post({ action: 'bankFinish' });
+ok(r.pending === 1 && r.errors.length === 1, 'a Plaid hiccup keeps the wait');
+s5.plaid['/link/token/get'] = good;
+ok(s5.post({ action: 'bankFinish' }).added.length === 1, 'and it connects afterwards');
 // 계좌 목록 읽기가 실패해도 토큰은 남아야 함 (연결 하나를 날리지 않게)
 const s2 = server();
 s2.plaid = Object.assign({}, s.plaid, { '/accounts/get': { error_code: 'INTERNAL_SERVER_ERROR' } });

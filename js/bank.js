@@ -10,6 +10,26 @@ export const MAP_KEY = 'meta.bank';   // { 은행 계좌 id: { acct: 장부 계�
 export const OVERLAP_DAYS = 7;        // 마지막으로 가져온 날보다 이만큼 앞에서부터 다시 읽기 (늦게 확정된 거래를 놓치지 않게. 이미 있는 건 중복으로 제외)
 export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)']];
 
+export const SERVER_VERSION = 2;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
+
+const STEP = [
+  [/credentials|username|password/, 'the bank user name and password', '은행 아이디·비밀번호를 넣는 단계'],
+  [/code|questions|selections|device|recaptcha/, 'the bank security check', '은행 인증번호 확인 단계'],
+  [/oauth/, 'the bank website sign-in', '은행 홈페이지 로그인 단계'],
+  [/account_selection/, 'choosing the accounts', '계좌를 고르는 단계'],
+  [/institution_not/, 'finding the bank', '은행을 찾는 단계']
+];
+/** 끝나지 않은 은행 로그인이 어디에서 멈췄는지 한 문장으로 */
+export function attemptText(a) {
+  if (!a) return '';
+  if (a.state === 'unopened') return 'The bank sign-in page has not been opened yet (은행 로그인 페이지를 아직 열지 않았어요)';
+  if (a.state === 'open') return 'The bank sign-in is not finished. Go on to the last screen of the Plaid page, then check again (은행 로그인이 아직 끝나지 않았어요. Plaid 페이지에서 마지막 완료 화면까지 간 뒤 다시 확인해 주세요)';
+  const s = STEP.find((x) => x[0].test(a.step || ''));
+  const why = a.reason ? ' Plaid: ' + String(a.reason).replace(/[()]/g, ' ') : '';
+  return 'The sign-in page was closed before the bank was connected' + (s ? ', at ' + s[1] : '') + '.' + (why || ' Please connect again.')
+    + ' (은행이 연결되기 전에 로그인 페이지가 닫혔어요' + (s ? '. 멈춘 곳은 ' + s[2] + '예요' : '') + '.' + (why ? why + '.' : '') + ' 다시 연결해 주세요)';
+}
+
 const MSG = {
   auth: 'Your sign-in expired. Sign in again at the top (로그인이 만료됐어요. 위쪽 로그인 버튼을 다시 눌러 주세요)',
   denied: 'This Google account is not allowed. Add it to BANK_ALLOWED_EMAILS in Apps Script (허용되지 않은 계정이에요. Apps Script 의 BANK_ALLOWED_EMAILS 에 이메일을 넣어 주세요)',

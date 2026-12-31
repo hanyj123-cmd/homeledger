@@ -25,6 +25,7 @@
 
 var BANK_CLIENT_ID_ = '73033444727-eihfhc1s2pnls6uqo677202nl88fpm4i.apps.googleusercontent.com';   // same public id as js/config.js
 var BANK_HOSTS_ = { sandbox: 'https://sandbox.plaid.com', production: 'https://production.plaid.com' };
+var BANK_VERSION_ = 2;                // the app asks for a new paste when this is too old
 var BANK_MAX_ITEMS_ = 10;             // Plaid Trial plan: 10 connections in total, removing one does not free it
 var BANK_DAYS_ = 180;                 // history asked for when a bank is first connected (cannot be changed later)
 var BANK_PENDING_KEY_ = 'BANK_PENDING';
@@ -132,6 +133,7 @@ function bankPublic_(it) {
 function bankStatus_() {
   var id = !!bankProps_().getProperty('PLAID_CLIENT_ID');
   return {
+    v: BANK_VERSION_,
     ready: { sandbox: id && !!bankSecret_('sandbox'), production: id && !!bankSecret_('production') },
     used: bankUsed_(), max: BANK_MAX_ITEMS_, pending: bankPending_().length, items: bankItems_().map(bankPublic_)
   };
@@ -163,21 +165,28 @@ function bankLink_(p, who) {
   return { url: r.hosted_link_url, env: env };
 }
 
-/** Collects finished sign-ins. Safe to call again and again: each one is saved once. */
+/**
+ * Collects finished sign-ins. Safe to call again and again: each one is saved once.
+ * A sign-in page can be closed and opened again, so a closed attempt never ends the wait: the link is kept for
+ * 6 hours (as long as Plaid keeps the result). `attempts` tells the app where each open link stands.
+ */
 function bankFinish_(who) {
   return bankLocked_(function () {
-    var added = [], errors = [], keep = [];
+    var added = [], errors = [], keep = [], attempts = [];
     bankPending_().forEach(function (w) {
       var age = Date.now() - w.at;
       var got, sessions, ended = false, results = [];
       try { got = plaid_(w.env, '/link/token/get', { link_token: w.t }); } catch (e) {
-        if (age < 2 * 3600e3 && e.code !== 'plaid') keep.push(w); else errors.push(String(e.message));
+        if (age < 6 * 3600e3 && e.plaid !== 'INVALID_LINK_TOKEN') keep.push(w);
+        errors.push(String(e.message));
         return;
       }
       sessions = got.link_sessions || [];
       sessions.forEach(function (s) {
         if (s.finished_at) ended = true;
-        ((s.results || {}).item_add_results || []).forEach(function (r) { if (r && r.public_token) results.push(r); });
+        var got1 = ((s.results || {}).item_add_results || []).filter(function (r) { return r && r.public_token; });
+        if (!got1.length && s.on_success && s.on_success.public_token) got1 = [{ public_token: s.on_success.public_token, institution: (s.on_success.metadata || {}).institution }];
+        results = results.concat(got1);
       });
       if (w.itemId) {                                   // signing in again
         try {
@@ -185,7 +194,8 @@ function bankFinish_(who) {
           var state = plaid_(it.env, '/item/get', { access_token: it.token });
           it.needsLogin = !!(state.item && state.item.error);
           bankSave_(it);
-          if (!ended && age < 2100e3) keep.push(w); else if (!it.needsLogin) added.push(it.id);
+          if (ended && !it.needsLogin) added.push(it.id);
+          else if (age < 2100e3) { keep.push(w); attempts.push(bankAttempt_(w, sessions)); }
         } catch (e2) { errors.push(String(e2.message)); }
         return;
       }
@@ -199,13 +209,27 @@ function bankFinish_(who) {
         try { rec.accounts = bankAccounts_(plaid_(w.env, '/accounts/get', { access_token: rec.token }).accounts); bankSave_(rec); } catch (e4) { /* filled in by the first download */ }
         added.push(rec.id);
       });
-      if (!results.length && !ended && age < 2100e3) keep.push(w);   // still open on Plaid's page
+      if (!results.length && age < 6 * 3600e3) { keep.push(w); attempts.push(bankAttempt_(w, sessions)); }
     });
     bankProps_().setProperty(BANK_PENDING_KEY_, JSON.stringify(keep));
     var out = bankStatus_();
-    out.added = added; out.errors = errors;
+    out.added = added; out.errors = errors; out.attempts = attempts;
     return out;
   });
+}
+
+/** Where one sign-in stands: 'unopened', 'open' or 'closed' (with Plaid's reason) */
+function bankAttempt_(w, sessions) {
+  var s = sessions.slice().sort(function (a, b) { return String(a.started_at || '') < String(b.started_at || '') ? 1 : -1; })[0];
+  var out = { env: w.env, at: w.at, state: !s ? 'unopened' : s.finished_at ? 'closed' : 'open', step: '', reason: '', bank: '' };
+  var x = s && (s.exit || s.on_exit);
+  if (x) {
+    var m = x.metadata || {}, e = x.error || {};
+    out.step = String(m.status || '').slice(0, 60);
+    out.bank = String((m.institution || {}).name || '').slice(0, 60);
+    out.reason = String(e.display_message || e.error_message || e.error_code || '').slice(0, 200);
+  }
+  return out;
 }
 
 function bankAccounts_(list) {
