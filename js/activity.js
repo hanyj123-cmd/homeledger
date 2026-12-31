@@ -439,6 +439,7 @@ export function render(api) {
       h('div', { class: 'row-main' },
         rowTitle(title, t.txn_id),
         h('div', { class: 'row-sub' }, sub.filter(Boolean).join(' · ')),
+        it.pending ? h('span', { class: 'src pend' }, 'Pending (확정 전)') : null,
         h('div', { class: 'row-acts' }, ownChip(it), splitBtn(it))),
       h('div', { class: 'row-right' },
         h('div', { class: 'row-amt ' + cls }, arrow + ' ' + fmt(amt)),
@@ -477,6 +478,7 @@ export function render(api) {
       const catEl = h('span', { class: 'catchip ' + groupClass(it) + (todo ? ' todo' : '') }, todo ? 'Needs category (분류 필요)' : (dsc.categoryName || ''));
       const descCell = h('td', { class: 'desc' },
         rowTitle(t.merchant || t.memo || dsc.categoryName, t.txn_id, 't'),
+        it.pending ? h('div', { class: 'm' }, h('span', { class: 'src pend' }, 'Pending (확정 전)')) : null,
         !wide ? h('div', { class: 'm' }, catEl) : null,
         wide ? null : h('div', { class: 'row-acts' }, ownChip(it), splitBtn(it)),
         t.merchant && t.memo ? h('div', { class: 'm' }, t.memo) : null,

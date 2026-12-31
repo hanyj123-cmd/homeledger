@@ -5,6 +5,7 @@ import * as I from '../js/importer.js';
 import * as B from '../js/bank.js';
 import * as Inbox from '../js/bankinbox.js';
 import * as BC from '../js/bankcheck.js';
+import * as P from '../js/pending.js';
 import { CONFIG } from '../js/config.js';
 
 let n = 0, bad = 0;
@@ -95,13 +96,13 @@ ok(r.items.length === 1 && s2.props.get('BANK_ITEM_it1').includes(TOKEN), 'token
 const T = (id, amount, o) => Object.assign({ transaction_id: id, date: '2026-12-20', name: 'n', original_description: 'TIM HORTONS #12', amount, iso_currency_code: 'CAD', pending: false }, o);
 s.plaid['/transactions/get'] = (b) => ({ accounts: ACCTS, total_transactions: 3, transactions: [T('a', 5.25), T('b', -100), T('c', 9, { pending: true })].slice(b.options.offset, b.options.offset + 2) });
 r = s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' });
-ok(r.lines.length === 2 && r.waiting === 1 && r.lines[0].amount === 5.25 && r.lines[0].description === 'TIM HORTONS #12', 'all pages read, pending left out');
+ok(r.lines.length === 3 && r.waiting === 1 && r.lines[2].pending === true && r.lines[0].pending === false && r.lines[0].amount === 5.25 && r.lines[0].description === 'TIM HORTONS #12', 'all pages read, pending marked');
 ok(r.loading === true && s.post({ action: 'bankStatus' }).items[0].days === 730 && s.calls.find((c) => c.path === '/link/token/create').body.transactions.days_requested === 730, 'two years asked for, and told while the older part is still coming');
 s.plaid['/transactions/sync'] = { transactions_update_status: 'HISTORICAL_UPDATE_COMPLETE' };
 const full = () => s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' });
 ok(full().loading === false, 'history complete');
 s.plaid['/transactions/sync'] = { error_code: 'INTERNAL_SERVER_ERROR' };
-ok(full().loading === false && full().lines.length === 2, 'remembered, not asked again');
+ok(full().loading === false && full().lines.length === 3, 'remembered, not asked again');
 ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: 'x', end: 'y' }).code === 'bad_request', 'bad dates');
 ok(r.waitingSum === 9 && r.balance && r.balance.current === 5, 'balance and pending total come with the transactions');
 // 카드·대출 정보
@@ -242,6 +243,73 @@ ok(Inbox.loginNeeded().join() === 'TD' && Inbox.pending(D(set0), [], accMap)[0].
 login = false; down = true; await Inbox.check(() => D(set0), o({ now: 1e12 + 9 * 3600e3 }));
 ok(Inbox.pending(D(set0), [], accMap)[0].count === 2, 'a failed check keeps what we had');
 let threw = false; try { await Inbox.check(() => D(set0), o({ force: true })); } catch (e) { threw = true; } ok(threw, 'asked by hand → the error is shown');
+// ───────── 확정 전(펜딩) ─────────
+{
+  const NOW = '2026-12-31T00:00:00Z';
+  const book2 = { stmt: [], items: [] };
+  const run = (rows, today) => {
+    const p = I.buildPreview(I.linesFromBank(rows).lines, { accountId: '1010', accMap, accounts: Array.from(accMap.values()), rules: [], items: book2.items, stmtLines: book2.stmt, bank: true, ignored: new Set() });
+    const by = new Map(book2.items.map((x) => [x.txn.txn_id, x]));
+    return { p, by, gone: P.goneLines(p, book2.stmt, '1010', by, { start: '2026-12-01', today: today || '2026-12-31' }) };
+  };
+  const apply = (puts) => {     // 저장을 흉내 냄
+    const up = (list, rows, k) => rows.forEach((x) => { const i = list.findIndex((y) => y[k] === x[k]); if (i >= 0) list[i] = x; else list.push(x); });
+    up(book2.stmt, puts.StatementLines || [], 'stmt_line_id');
+    const tx = book2.items.map((x) => x.txn), ps = book2.items.flatMap((x) => x.ps);
+    up(tx, puts.Transactions || [], 'txn_id'); up(ps, puts.Postings || [], 'posting_id');
+    book2.items = tx.filter((t) => !t.deleted).map((t) => ({ txn: t, ps: ps.filter((x) => x.txn_id === t.txn_id && !x.deleted), desc: { kind: 'EXPENSE' } }));
+  };
+  const imp = (x) => apply(I.buildRecords(x.p.filter((q) => !q.line.change), { accountId: '1010', accMap, rules: [], profile: null, now: NOW }).puts);
+  const pen = (id, date, amt, d) => Object.assign(line(id, date, amt, d), { pending: true });
+  const post = (id, date, amt, d, pid) => Object.assign(line(id, date, amt, d), { pendingId: pid || '' });
+  const bal = () => book2.items.reduce((s, x) => s + x.ps.filter((q) => q.account_id === '1010').reduce((a, q) => a + q.amount_cad, 0), 0);
+
+  let x = run([pen('p1', '2026-12-20', 40, 'KINTON RAMEN'), pen('p2', '2026-12-20', 25, 'UBER TRIP'), pen('p3', '2026-12-21', 150, 'ESSO HOLD')]);
+  ok(x.p.every((q) => q.action === 'NEW') && x.p[0].line.pending, 'pending ones can be imported');
+  imp(x);
+  ok(book2.stmt.length === 3 && book2.stmt.every(P.isPending) && bal() === -215, 'saved and marked as pending');
+  x = run([pen('p1', '2026-12-20', 40, 'KINTON RAMEN'), pen('p2', '2026-12-20', 25, 'UBER TRIP'), pen('p3', '2026-12-21', 150, 'ESSO HOLD')]);
+  ok(!x.p.some(P.isNewRow) && !x.gone.length && P.settleRecords(x.p, x.by, NOW) === null, 'still pending → nothing to do');
+  // 우버 그대로 확정, 식당은 팁이 붙어 확정, 주유소 승인은 사라짐
+  const later = [post('q1', '2026-12-22', 48, 'KINTON RAMEN TORONTO', 'p1'), post('q2', '2026-12-23', 25, 'UBER* TRIP', 'p2')];
+  x = run(later);
+  ok(x.p.filter(P.isNewRow).length === 1 && x.p[0].action === 'UPDATE' && x.p[0].line.change.from === 40 && x.p[0].line.change.to === 48, 'tip: asked about 40 → 48');
+  ok(x.gone.length === 1 && x.gone[0].stmt.bank_txn_id === 'p3' && x.gone[0].action === 'WAIT', 'vanished hold is listed, nothing decided');
+  ok(run(later, '2026-12-23').gone.length === 0, 'not called vanished too early');
+  const s0 = P.settleRecords(x.p, x.by, NOW);
+  ok(s0.StatementLines.length === 1 && s0.StatementLines[0].bank_txn_id === 'q2' && s0.StatementLines[0].date === '2026-12-23' && !P.isPending(s0.StatementLines[0]) && !s0.Postings && s0.Transactions[0].posted_date === '2026-12-23', 'same amount: linked by itself, no amount touched');
+  const keep = structuredClone(book2);
+  apply(s0);
+  ok(bal() === -215 && !run(later).p.some((q) => q.line.bankId === 'q2' && P.isNewRow(q)), 'linked once');
+  // 다른 기기에 남아 있던 예전 목록
+  ok(!run([pen('p2', '2026-12-20', 25, 'UBER TRIP')]).p.some(P.isNewRow), 'an older list on another device does not bring it back');
+  // 같은 거래가 CSV 로 다시 와도 중복
+  const csv2 = I.buildPreview([{ date: '2026-12-23', description: 'UBER* TRIP', merchant: 'UBER', amount: 25 }], { accountId: '1010', accMap, accounts: [], rules: [], items: book2.items, stmtLines: book2.stmt });
+  ok(csv2[0].action === 'SKIP', 'CSV after posting → duplicate');
+  const csv3 = I.buildPreview([{ date: '2026-12-24', description: 'ESSO', merchant: 'ESSO', amount: 150 }], { accountId: '1010', accMap, accounts: [], rules: [], items: book2.items, stmtLines: book2.stmt });
+  ok(csv3[0].action === 'SKIP', 'CSV while the bank line is still pending → duplicate');
+  x = run(later); x.gone[0].action = 'DELETE';
+  const d = P.decide(x.p, x.gone, NOW);
+  apply(d.puts);
+  ok(d.counts.updated === 1 && d.counts.removed === 1 && bal() === -73, 'amount updated, hold removed: ' + bal());
+  ok(d.puts.Postings.filter((q) => !q.deleted).reduce((a, q) => a + q.amount_cad, 0) === 0, 'still balanced');
+  x = run(later);
+  ok(!x.p.some(P.isNewRow) && !x.gone.length, 'all settled');
+  // 은행이 연결해 주지 않은 경우 (pendingId 없음)
+  Object.assign(book2, structuredClone(keep));
+  x = run([post('q1', '2026-12-22', 48, 'KINTON RAMEN TORONTO'), post('q2', '2026-12-23', 25, 'UBER* TRIP'), post('zz', '2026-12-23', 9, 'KINTON RAMEN')]);
+  ok(x.p[0].line.change && x.p[1].line.settles && !x.p[1].line.change && x.p[2].action === 'NEW' && !x.p[2].line.settles, 'found by amount, name and date without the link');
+  // 이미 사용자가 팁까지 고쳐 둔 경우 · 영수증이 붙은 경우
+  book2.items.find((q) => q.ps.some((y) => y.amount_cad === -40)).ps.forEach((y) => { y.amount_cad *= 1.2; });
+  ok(!run(later).p[0].line.change, 'already corrected by hand → just linked');
+  Object.assign(book2, structuredClone(keep));
+  book2.items.find((q) => q.ps.some((y) => y.amount_cad === -40)).txn.receipt_id = 'r1';
+  x = run(later); ok(x.p[0].line.change && !x.p[0].line.change.editable && x.p[0].action === 'SKIP', 'with a receipt: not changed for the user');
+  ok(I.buildPreview(I.linesFromBank([post('q9', '2026-12-22', 5, 'X', 'p9')]).lines, { accountId: '1010', accMap, accounts: [], rules: [], items: [], stmtLines: [], bank: true, ignored: new Set(['p9']) })[0].line.ignored, 'left out while pending stays left out once posted');
+  ok(B.range('auto', '1010', [{ account_id: '1010', date: '2026-12-10', bank_pending: 'Y' }, { account_id: '1010', date: '2026-12-30' }], '2026-12-31').start === '2026-12-09', 'reads back to the oldest pending one');
+  ok(P.balanceHasPending({ current: 100, available: 4900, limit: 5000 }, 30, 'LIABILITY') && !P.balanceHasPending({ current: 100, available: 4870, limit: 5000 }, 30, 'LIABILITY') && !P.balanceHasPending({ current: 100, available: null }, 30, 'ASSET'), 'whether the bank balance has pending in it');
+}
+
 // ───────── 잔액 확인 ─────────
 const am = new Map([['1010', acc('1010', 'ASSET')], ['2010', acc('2010', 'LIABILITY')], ['5010', acc('5010', 'EXPENSE')]]);
 const it = (id, date, a, amt, o) => Object.assign({ txn: Object.assign({ txn_id: id, date, merchant: 'M' + id }, (o || {}).txn), ps: [{ account_id: a, amount_cad: amt }], desc: { kind: (o || {}).kind || 'EXPENSE' } });
@@ -253,6 +321,9 @@ ok(cmp('1010', 720, { rows: [nl(50)] }).state === 'new' && cmp('2010', 200, { ro
 ok(cmp('1010', 770, { rows: [nl(50, { action: 'MATCH' })] }).state === 'ok' && cmp('1010', 720, { rows: [nl(50, { action: 'MATCH' })] }).state === 'off', 'a line linked to an existing entry changes no balance');
 ok(cmp('1010', 750, { waitingSum: 20 }).state === 'pending', 'pending explains it');
 ok(cmp('1010', 745, { rows: [nl(25, { line: { ignored: true }, action: 'SKIP' })] }).state === 'left', 'left-out lines explain it');
+const pn = (amount, o) => nl(amount, { line: Object.assign({ pending: true }, o) });
+ok(cmp('1010', 790, { rows: [pn(20, { dup: true })], waitingSum: 20 }).state === 'pending' && cmp('1010', 770, { rows: [pn(20, { dup: true })], waitingSum: 20 }).state === 'ok', 'pending already in the ledger, whether or not the bank balance has it');
+ok(cmp('1010', 770, { rows: [pn(20)], waitingSum: 20 }).maybeDup === false && cmp('1010', 750, { rows: [pn(20)], waitingSum: 20 }).state === 'new', 'new pending ones');
 let c = cmp('1010', 800);
 ok(c.state === 'off' && c.rest === 30 && c.hint.kind === 'extra' && c.hint.id === 't2', 'points at the entry the bank does not have');
 ok(cmp('1010', 900, { acks: { 1010: 130 } }).state === 'known' && cmp('1010', 901, { acks: { 1010: 130 } }).state === 'off', 'a known difference is told again once it changes');

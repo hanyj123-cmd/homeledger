@@ -13,7 +13,7 @@ export const CONFIG = {
   SYNC_SHEETS: ['Accounts', 'TaxCodes', 'Settings', 'Rules', 'FxRates', 'Transactions', 'Postings', 'ImportProfiles', 'StatementLines', 'Receipts', 'LineItems', 'Budgets'],
   AUTO_SYNC_MS: 60000,
   RECEIPT_API_URL: 'https://script.google.com/macros/s/AKfycbzMiItzeZw23yPNth8Fk7khP3DP012RoMIxHBrVFvyxc2kwrjHttlSEePdLWf9diNrv/exec',
-  APP_VERSION: '0.44.0'
+  APP_VERSION: '0.45.0'
 };
 
 // 각 시트의 첫 번째 열 = 행의 고유 키
@@ -55,7 +55,7 @@ export const HEADERS = {
     'desc_cols', 'debit_col', 'credit_col', 'amount_col', 'sign_flip', 'skip_rows_regex'].concat(TAIL),
   StatementLines: ['stmt_line_id', 'import_id', 'account_id', 'date', 'description_raw', 'merchant_norm',
     'amount', 'currency', 'foreign_amount_hint', 'foreign_currency_hint', 'dedupe_key',
-    'match_status', 'matched_txn_id', 'match_score', 'rule_id'].concat(TAIL, ['bank_txn_id']),   // bank_txn_id(은행 연결 거래의 고유번호)는 v0.39 에 추가 — 맨 끝
+    'match_status', 'matched_txn_id', 'match_score', 'rule_id'].concat(TAIL, ['bank_txn_id', 'bank_pending', 'bank_prev_id']),   // bank_txn_id(은행 연결 거래의 고유번호)는 v0.39, bank_pending('Y' = 확정 전)과 bank_prev_id(확정되기 전 번호)는 v0.45 에 추가 — 맨 끝
   Receipts: ['receipt_id', 'txn_id', 'drive_file_id', 'file_name', 'mime', 'sha256',
     'parse_status', 'parse_model', 'parsed_json', 'confidence', 'error', 'uploaded_at'].concat(TAIL),
   LineItems: ['line_id', 'txn_id', 'line_no', 'item_name', 'item_name_raw', 'qty', 'unit_price',

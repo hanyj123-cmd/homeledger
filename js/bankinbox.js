@@ -7,6 +7,7 @@ import * as I from './importer.js';
 import * as Lg from './ledger.js';
 import { getMeta, setMeta } from './store.js';
 import { getToken } from './auth.js';
+import { isNewRow, goneLines, settleRecords } from './pending.js';
 
 export const EVERY_MS = 3 * 3600e3;    // Plaid 도 은행을 하루 1~4번만 확인하므로 더 자주 볼 필요가 없음
 export const RETRY_MS = 15 * 60e3;
@@ -63,7 +64,7 @@ async function run(data, o) {
         const r = B.range('auto', map[j.a.id].acct, d.stmtLines, today);
         try {
           const got = await call('bankTxns', { itemId: j.it.id, accountId: j.a.id, start: r.start, end: r.end });
-          next.accts[j.a.id] = { itemId: j.it.id, name: j.it.institution + ' · ' + B.acctTitle(j.a) + ' · ' + r.start + ' – ' + r.end, lines: got.lines, waiting: got.waiting, waitingSum: got.waitingSum || 0, balance: got.balance || null };
+          next.accts[j.a.id] = { start: r.start, end: r.end, itemId: j.it.id, name: j.it.institution + ' · ' + B.acctTitle(j.a) + ' · ' + r.start + ' – ' + r.end, lines: got.lines, waiting: got.waiting, waitingSum: got.waitingSum || 0, balance: got.balance || null };
         } catch (e) {
           if (e && e.code === 'login') { if (next.login.indexOf(j.it.institution) < 0) next.login.push(j.it.institution); } else failed = e;
         }
@@ -94,22 +95,24 @@ export function loginNeeded() { return box ? box.login.slice() : []; }
 /** 마지막으로 확인한 내용 (없으면 null) */
 export function info() { return box && box.at ? box : null; }
 
-/** 짝지은 은행 계좌마다 미리보기 줄: [{ bankAccId, acct, name, balance, waiting, waitingSum, rows, entry, flip }] */
+/** 짝지은 은행 계좌마다 미리보기 줄: [{ bankAccId, acct, name, balance, waiting, waitingSum, rows, gone(은행에서 사라진 펜딩), flip }] */
 export function accounts(data, items, accMap) {
   if (!box || !data) return [];
   if (cache.k && cache.k.data === data && cache.k.items === items && cache.k.box === box) return cache.v;
   const map = B.readMap(data.settings);
+  const byTxn = new Map(items.map((it) => [String(it.txn.txn_id), it]));
   const out = [];
   Object.keys(box.accts).forEach((id) => {
     const e = box.accts[id], m = map[id];
     if (!m || !accMap.has(String(m.acct))) return;
     out.push({
-      bankAccId: id, acct: String(m.acct), flip: !!m.flip, name: e.name, itemId: e.itemId, balance: e.balance || null, waiting: e.waiting, waitingSum: e.waitingSum || 0, lines: e.lines,
+      bankAccId: id, acct: String(m.acct), flip: !!m.flip, name: e.name, itemId: e.itemId, balance: e.balance || null, waiting: e.waiting, waitingSum: (m.flip ? -1 : 1) * (e.waitingSum || 0), lines: e.lines, start: e.start || '',
       rows: I.buildPreview(I.linesFromBank(e.lines, { flip: !!m.flip }).lines, {
         accountId: String(m.acct), accMap, accounts: data.accounts, rules: data.rules, items, stmtLines: data.stmtLines, bank: true, ignored: B.readSkips(data.settings, id)
       })
     });
   });
+  out.forEach((a) => { a.gone = a.start ? goneLines(a.rows, data.stmtLines, a.acct, byTxn, { start: a.start, today: box.accts[a.bankAccId].end || Lg.todayStr() }) : []; });
   cache = { k: { data, items, box }, v: out };
   return out;
 }
@@ -117,7 +120,18 @@ export function accounts(data, items, accMap) {
 /** 새 거래가 있는 계좌들 → 가져오기 화면(showBank)에 그대로 넘길 수 있는 모양 + count */
 export function pending(data, items, accMap) {
   return accounts(data, items, accMap).map((a) => ({
-    lines: a.lines, waiting: a.waiting, balance: a.balance, test: false, bankAccId: a.bankAccId, accountId: a.acct, flip: a.flip, name: a.name,
-    count: a.rows.filter((r) => !r.line.dup && !r.line.ignored).length
+    lines: a.lines, waiting: a.waiting, balance: a.balance, test: false, bankAccId: a.bankAccId, accountId: a.acct, flip: a.flip, name: a.name, start: a.start, waitingSum: a.waitingSum,
+    count: a.rows.filter(isNewRow).length + a.gone.length
   })).filter((b) => b.count);
+}
+
+/** 금액이 그대로 확정된 펜딩을 잇는 행들 (장부 금액은 안 바뀜). 없으면 null */
+export function settles(data, items, accMap, now) {
+  const byTxn = new Map(items.map((it) => [String(it.txn.txn_id), it]));
+  const out = { StatementLines: [], Transactions: [] };
+  accounts(data, items, accMap).forEach((a) => {
+    const p = settleRecords(a.rows, byTxn, now);
+    if (p) { out.StatementLines.push(...p.StatementLines); out.Transactions.push(...p.Transactions); }
+  });
+  return out.StatementLines.length ? out : null;
 }

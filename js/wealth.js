@@ -274,7 +274,7 @@ export function render(api) {
       const d = fmt(Math.abs(x.rest));
       if (x.state === 'ok') return x.maybeDup ? 'The balance already matches, but ' + x.newN + ' new transactions are waiting. You may have typed them in already, so check before importing (잔액은 이미 맞는데 새 거래 ' + x.newN + '건이 남아 있어요. 직접 적어 둔 거래일 수 있으니 가져오기 전에 확인하세요)' : '';
       if (x.state === 'new') return 'Import ' + x.newN + ' new transactions and it matches (새 거래 ' + x.newN + '건을 가져오면 맞아요)';
-      if (x.state === 'pending') return 'The rest is still pending at the bank, ' + d + ' (나머지 ' + d + ' 는 은행에서 아직 확정되지 않은 거래예요)';
+      if (x.state === 'pending') return 'Pending transactions of ' + fmt(x.pend) + ' are not in the bank balance yet. It matches once they post (확정 전 거래 ' + fmt(x.pend) + ' 가 은행 잔액에 아직 안 들어 있어요. 확정되면 맞아요)';
       if (x.state === 'left') return 'The rest is what you left out when importing, ' + d + ' (나머지 ' + d + ' 는 가져올 때 제외한 거래예요)';
       if (x.state === 'valued') return 'This account uses a calculated value, not the transactions (이 계좌는 거래가 아니라 시세나 상환표로 계산한 값을 써요)';
       if (x.state === 'none') return 'The bank gave no CAD balance (은행이 캐나다 달러 잔액을 주지 않았어요)';

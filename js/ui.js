@@ -5,6 +5,7 @@ import * as sync from './sync.js';
 import * as auth from './auth.js';
 import * as importui from './importui.js';
 import * as inbox from './bankinbox.js';
+import { isPending } from './pending.js';
 import * as reports from './reports.js';
 import * as receiptui from './receiptui.js';
 import * as activity from './activity.js';
@@ -77,9 +78,10 @@ function derive(data) {
     if (!byTxn.has(id)) byTxn.set(id, []);
     byTxn.get(id).push(p);
   });
+  const pend = new Set((data.stmtLines || []).filter(isPending).map((s) => String(s.matched_txn_id)));   // 은행에서 아직 확정되지 않은 거래
   const items = txns.map((t, i) => {
     const ps = byTxn.get(String(t.txn_id)) || [];
-    return { txn: t, ps, desc: L.describeTxn(t, ps, accMap), _seq: i };
+    return { txn: t, ps, desc: L.describeTxn(t, ps, accMap), pending: pend.has(String(t.txn_id)), _seq: i };
   });
   items.sort((a, b) => L.cmpChrono(b, a));   // 최신이 위 (잔액 누적은 정확히 이 반대 순서)
   return { accMap, items, itemById: new Map(items.map((i) => [String(i.txn.txn_id), i])) };
@@ -204,11 +206,14 @@ export async function init() {
   checkBank();
 }
 // 은행 연결: 새 거래를 확인하고, 알릴 내용이 바뀌었을 때만 화면을 다시 그림 (장부에는 쓰지 않음)
-let bankSeen = '';
+let bankSeen = '', settling = false;
 async function checkBank() {
   if (!state.d || document.visibilityState === 'hidden') return;
   try {
     await inbox.check(() => state.data);
+    // 금액 그대로 확정된 펜딩은 묻지 않고 이어 둠 (장부 금액은 그대로)
+    const done = inbox.settles(state.data, state.d.items, state.d.accMap, L.nowIso());
+    if (done && !settling) { settling = true; try { await sync.saveBatch(done, ['Transactions', 'StatementLines']); await reload(); } finally { settling = false; } }
     const k = inbox.pending(state.data, state.d.items, state.d.accMap).map((b) => b.bankAccId + b.count).join() + '|' + inbox.loginNeeded().join() + '|' + ((inbox.info() || {}).at || 0);
     if (k !== bankSeen) { bankSeen = k; if (state.tab === 'summary' || state.tab === 'txns' || (state.tab === 'wealth' && (state.wl || {}).tab === 'bank')) renderBody(); }
   } catch (e) { console.error(e); }

@@ -5,6 +5,7 @@
 //   - 입출금 계좌: 출금 +, 입금 −   - 카드: 사용 +, 결제/환불 −
 import { CONFIG } from './config.js';
 import * as L from './ledger.js';
+import { linkPending, changeOf, isPending } from './pending.js';
 import { makeGuesser } from './categorize.js';
 
 export const XLSX_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
@@ -561,7 +562,7 @@ export function linesFromBank(rows, opts) {
     if (!Number.isFinite(amount) || amount === 0) { out.skipped.push({ idx, reason: 'no amount (금액 없음)', text }); return; }
     if (r.currency !== 'CAD') { out.skipped.push({ idx, reason: 'not in CAD, add it by hand (CAD 가 아니라서 직접 입력하세요)', text }); return; }
     out.lines.push({
-      idx, bankId: String(r.id || ''), date: r.date, description, merchant: cleanMerchant(description),
+      idx, bankId: String(r.id || ''), pending: r.pending === true, pendingId: String(r.pendingId || ''), date: r.date, description, merchant: cleanMerchant(description),
       amount: flip ? -amount : amount, foreign: foreignHint(description)
     });
   });
@@ -578,8 +579,13 @@ export function buildPreview(parsedLines, ctx) {
   // 은행 연결: 거래 고유번호가 같으면 확실히 같은 거래. 그 기존 줄은 다른 새 줄의 중복 판단에 다시 쓰지 않습니다.
   const taken = new Set();
   const byBank = new Map(mine.filter((s) => s.bank_txn_id).map((s) => [String(s.bank_txn_id), s]));
-  const idDup = parsedLines.filter((ln) => ln.bankId && byBank.has(ln.bankId));
-  idDup.forEach((ln) => { taken.add(byBank.get(ln.bankId)); });
+  // 다른 기기가 먼저 확정 처리한 뒤, 이 기기에 남은 예전 목록의 펜딩 번호도 알아봅니다
+  mine.forEach((s) => { if (s.bank_prev_id && !byBank.has(String(s.bank_prev_id))) byBank.set(String(s.bank_prev_id), s); });
+  // 전에 "확정 전"으로 가져온 거래가 확정되면 새 번호로 오므로, 그 줄과 이어서 같은 거래로 봅니다
+  if (ctx.bank) linkPending(parsedLines, mine, nameSim);
+  const oldOf = (ln) => ln.settles || byBank.get(ln.bankId);
+  const idDup = parsedLines.filter((ln) => ln.bankId && oldOf(ln));
+  idDup.forEach((ln) => { taken.add(oldOf(ln)); });
   assignKeys(accountId, parsedLines.filter((ln) => idDup.indexOf(ln) < 0), mine, Array.from(taken, (s) => String(s.dedupe_key)));
   const keyed = new Map(mine.map((s) => [String(s.dedupe_key), s]));
   parsedLines.forEach((ln) => { if (ln.dup && keyed.has(ln.dedupe_key)) taken.add(keyed.get(ln.dedupe_key)); });
@@ -591,8 +597,10 @@ export function buildPreview(parsedLines, ctx) {
       let n = 1;
       while (seen.has(base + n)) n++;
       seen.add(base + n);
-      Object.assign(ln, { dup: true, dedupe_key: String(byBank.get(ln.bankId).dedupe_key), altKey: base + n });
+      Object.assign(ln, { dup: true, dedupe_key: String(oldOf(ln).dedupe_key), altKey: base + n });
     });
+    const byTxn = new Map((ctx.items || []).map((it) => [String(it.txn.txn_id), it]));
+    idDup.forEach((ln) => { ln.change = changeOf(ln, accountId, byTxn); });
   }
   const claimed = new Set(all.filter((s) => s.matched_txn_id).map((s) => String(s.matched_txn_id) + '|' + s.account_id));
   // 스크린샷 · 은행 연결: 이미 가져온 명세서 줄과 금액이 같고 날짜가 ±2일 이내면 (이름이 달라도) 중복으로 보고 제외합니다. 한 줄은 한 번만 소모.
@@ -610,6 +618,15 @@ export function buildPreview(parsedLines, ctx) {
       if (best >= 0) { used.add(best); ln.dup = true; ln.dupLoose = true; ln.altKey = ln.dedupe_key; }
     });
   }
+  // 파일·스크린샷에 나온 확정 거래가, 은행 연결로 먼저 가져온 "확정 전" 거래인 경우 (확정일은 며칠 늦음)
+  if (!ctx.bank) {
+    const used = new Set();
+    parsedLines.forEach((ln) => {
+      if (ln.dup) return;
+      const s = mine.find((e) => isPending(e) && !used.has(e) && !taken.has(e) && centsOf(L.num(e.amount)) === centsOf(ln.amount) && dayNum(ln.date) - dayNum(String(e.date)) >= 0 && dayNum(ln.date) - dayNum(String(e.date)) <= 14);
+      if (s) { used.add(s); ln.dup = true; ln.dupLoose = true; ln.altKey = ln.dedupe_key; }
+    });
+  }
   const fresh = parsedLines.filter((l) => !l.dup);
   const matches = matchLines(fresh, accountId, ctx.items || [], claimed, { loose: !!ctx.loose });
   const mById = new Map(fresh.map((l, i) => [l, matches[i]]));
@@ -621,8 +638,9 @@ export function buildPreview(parsedLines, ctx) {
     if (!target || !ctx.accMap.has(target) || target === accountId) { target = ctx.accMap.has(UNCATEGORIZED_ID) ? UNCATEGORIZED_ID : ''; source = ''; }
     const m = mById.get(ln) || null;
     let action = 'NEW';
-    ln.ignored = !ln.dup && !!(ln.bankId && ctx.ignored && ctx.ignored.has(ln.bankId));   // 전에 제외한 은행 거래
-    if (ln.dup || ln.ignored) action = 'SKIP';
+    ln.ignored = !ln.dup && !!(ln.bankId && ctx.ignored && (ctx.ignored.has(ln.bankId) || (ln.pendingId && ctx.ignored.has(ln.pendingId))));   // 전에 제외한 은행 거래
+    if (ln.change) action = ln.change.editable ? 'UPDATE' : 'SKIP';   // 확정되면서 금액이 바뀜
+    else if (ln.dup || ln.ignored) action = 'SKIP';
     else if (m && m.score >= AUTO_MATCH_SCORE) action = 'MATCH';
     return { line: ln, action, target, source, confidence: source && g ? g.confidence : 0, ruleId: g && g.ruleId ? g.ruleId : '', match: m, touched: false, original: target };
   });
@@ -674,6 +692,7 @@ export function buildRecords(rows, ctx) {
       updated_at: now, deleted: false
     };
     if (ln.bankId) sl.bank_txn_id = ln.bankId;
+    if (ln.pending) sl.bank_pending = 'Y';
     if (r.action === 'MATCH' && r.match) {
       const t = r.match.item.txn;
       puts.Transactions.push(Object.assign({}, t, { posted_date: ln.date, statement_line_id: t.statement_line_id || slId, status: 'MATCHED', updated_at: now }));

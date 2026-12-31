@@ -26,7 +26,7 @@
 
 var BANK_CLIENT_ID_ = '73033444727-eihfhc1s2pnls6uqo677202nl88fpm4i.apps.googleusercontent.com';   // same public id as js/config.js
 var BANK_HOSTS_ = { sandbox: 'https://sandbox.plaid.com', production: 'https://production.plaid.com' };
-var BANK_VERSION_ = 5;                // the app asks for a new paste when this is too old
+var BANK_VERSION_ = 6;                // the app asks for a new paste when this is too old
 var BANK_MAX_ITEMS_ = 10;             // Plaid Trial plan: 10 connections in total, removing one does not free it
 var BANK_DAYS_ = 730;                 // history asked for when a bank is first connected: Plaid's maximum, 2 years (cannot be changed later)
 var BANK_PENDING_KEY_ = 'BANK_PENDING';
@@ -271,7 +271,8 @@ function bankAccounts_(list) {
   });
 }
 
-/** Posted transactions of one account between two dates. amount: money OUT is positive (Plaid's rule, same as the app's). */
+/** Transactions of one account between two dates. Pending ones are marked: they get a new id (pendingId links back) and may change once posted.
+ * amount: money OUT is positive (Plaid's rule, same as the app's). */
 function bankTxns_(p) {
   var it = bankItem_(p.itemId);
   var day = /^\d{4}-\d{2}-\d{2}$/;
@@ -287,8 +288,8 @@ function bankTxns_(p) {
       total = r.total_transactions || 0;
       accounts = accounts || r.accounts;
       page.forEach(function (t) {
-        if (t.pending) { waiting++; waitingSum += t.amount; return; }           // the bank may still change these: they come once posted
-        lines.push({ id: t.transaction_id, date: t.date, description: String(t.original_description || t.name || t.merchant_name || '').slice(0, 200), amount: t.amount, currency: t.iso_currency_code || t.unofficial_currency_code || '' });
+        if (t.pending) { waiting++; waitingSum += t.amount; }
+        lines.push({ id: t.transaction_id, pending: !!t.pending, pendingId: t.pending_transaction_id || '', date: t.date, description: String(t.original_description || t.name || t.merchant_name || '').slice(0, 200), amount: t.amount, currency: t.iso_currency_code || t.unofficial_currency_code || '' });
       });
       offset += page.length;
       if (!page.length) break;

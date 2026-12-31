@@ -2601,3 +2601,10 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .wl-b-due { cursor: default; }
 .wl-b-due .amt { text-decoration: none; cursor: default; }
 .wl-b-due .amt .pillt { font-size: 0.76rem; }
+
+.src.pend { display: inline-block; margin-top: 4px; background: #fdf1e7; color: #8a3f0a; border-color: #f1c7a8; }
+:root[data-theme="dark"] .src.pend { background: transparent; color: var(--warn-ink); border-color: var(--warn); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .src.pend { background: transparent; color: var(--warn-ink); border-color: var(--warn); } }
+.imp-change { color: var(--warn-ink); white-space: normal; }
+.imp-gone-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: center; border-top: 1px solid var(--line); padding: 10px 0; }
+@media (max-width: 640px) { .imp-gone-row { grid-template-columns: minmax(0, 1fr); gap: 6px; } }

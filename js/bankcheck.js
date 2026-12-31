@@ -1,6 +1,7 @@
 // 은행 잔액 ↔ 가계부 잔액 비교, 카드·대출 결제일, 부채 설정(이율·한도) 채우기. 계산만 하고 저장·화면은 하지 않습니다.
 import * as L from './ledger.js';
 import * as M from './meta.js';
+import { isNewRow } from './pending.js';
 
 export const ACK_KEY = 'meta.bankack';   // { 장부 계좌 id: 알고 있다고 표시한 차이 }
 const r2 = (n) => Math.round(n * 100) / 100;
@@ -20,13 +21,13 @@ export function ledgerBalances(items, accMap, today) {
  * 계좌마다 은행과 가계부를 비교합니다.
  * entries = [{ bankAccId, acct, name, balance: { current, currency }, waitingSum(확정 전, 나간 돈 +), rows: 미리보기 줄 }]
  * ctx = { items, accMap, overrides(평가로 덮어쓴 잔액), acks, today }
- * state: ok 맞음 · new 새 거래를 가져오면 맞음 · pending 확정 전 거래만큼 차이 · left 제외한 거래만큼 차이 · known 알고 있는 차이 · valued 평가액과 비교 · off 이유를 모름 · none 비교 못 함
+ * state: ok 맞음 · new 새 거래를 가져오면 맞음 · pending 은행 잔액에 확정 전 거래가 아직 안 들어 있음 · left 제외한 거래만큼 차이 · known 알고 있는 차이 · valued 평가액과 비교 · off 이유를 모름 · none 비교 못 함
  */
 export function compare(entries, ctx) {
   const led = ledgerBalances(ctx.items, ctx.accMap, ctx.today);
   return entries.map((e) => {
     const a = ctx.accMap.get(String(e.acct));
-    const out = { acct: String(e.acct), bankAccId: e.bankAccId, name: e.name, bank: null, ledger: null, diff: 0, rest: 0, newN: 0, newSum: 0, state: 'none', hint: null, maybeDup: false };
+    const out = { acct: String(e.acct), bankAccId: e.bankAccId, name: e.name, bank: null, ledger: null, diff: 0, rest: 0, newN: 0, newSum: 0, state: 'none', hint: null, maybeDup: false, pend: 0 };
     const b = e.balance;
     if (!a || !b || typeof b.current !== 'number' || (b.currency && b.currency !== 'CAD')) return out;
     const s = a.type === 'LIABILITY' ? 1 : -1;           // 나간 돈 1달러가 화면의 잔액을 얼마나 바꾸는지
@@ -35,17 +36,22 @@ export function compare(entries, ctx) {
     out.ledger = r2(valued ? ctx.overrides.get(out.acct) : led.get(out.acct) || 0);
     out.diff = r2(out.bank - out.ledger);
     const rows = e.rows || [];
-    const fresh = rows.filter((r) => !r.line.dup && !r.line.ignored);
+    const fresh = rows.filter(isNewRow);
     out.newN = fresh.length;
-    out.newSum = r2(fresh.filter((r) => r.action === 'NEW').reduce((x, r) => x + s * r.line.amount, 0));
+    out.newSum = r2(fresh.reduce((x, r) => x + (r.line.change ? s * r.line.change.delta : r.action === 'NEW' ? s * r.line.amount : 0), 0));
     const left = r2(rows.filter((r) => r.line.ignored).reduce((x, r) => x + s * r.line.amount, 0));
     const wait = r2(s * (Number(e.waitingSum) || 0));
-    if (zero(out.diff)) { out.state = 'ok'; out.maybeDup = !zero(out.newSum); return out; }
+    // 은행 잔액에 펜딩이 들어 있는지는 은행마다 다름. pend = 가계부에는 있고(또는 가져올 거고) 은행 잔액에는 아직 없을 수 있는 금액
+    const pendLeft = r2(rows.filter((r) => r.line.ignored && r.line.pending).reduce((x, r) => x + s * r.line.amount, 0));
+    const pend = r2(wait - pendLeft), hasRows = rows.some((r) => r.line.pending);
+    const isPend = (v) => !zero(wait) && ((hasRows && !zero(pend) && zero(v + pend)) || (!hasRows && zero(v - wait)));
+    out.pend = Math.abs(hasRows ? pend : wait);
+    if (zero(out.diff)) { out.state = 'ok'; out.maybeDup = !zero(out.newSum) && !isPend(r2(-out.newSum)); return out; }
     if (valued) { out.state = 'valued'; out.rest = out.diff; return out; }
     out.rest = r2(out.diff - out.newSum);
     if (zero(out.rest)) out.state = 'new';
-    else if (!zero(wait) && zero(out.rest - wait)) out.state = 'pending';
-    else if (!zero(left) && (zero(out.rest - left) || zero(out.rest - left - wait))) out.state = 'left';
+    else if (isPend(out.rest)) out.state = 'pending';
+    else if (!zero(left) && (zero(out.rest - left) || zero(out.rest - (left - pendLeft) + pend))) out.state = 'left';
     else {
       const ack = ctx.acks && ctx.acks[out.acct];
       out.state = typeof ack === 'number' && zero(ack - out.rest) ? 'known' : 'off';

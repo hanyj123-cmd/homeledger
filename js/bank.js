@@ -5,12 +5,13 @@ import { getToken } from './auth.js';
 import * as M from './meta.js';
 import * as Lg from './ledger.js';
 import { last4List } from './receipts.js';
+import { isPending } from './pending.js';
 
 export const MAP_KEY = 'meta.bank';   // { 은행 계좌 id: { acct: 장부 계좌 id, flip: 부호 반대로 } }
 export const OVERLAP_DAYS = 7;        // 마지막으로 가져온 날보다 이만큼 앞에서부터 다시 읽기 (늦게 확정된 거래를 놓치지 않게. 이미 있는 건 중복으로 제외)
 export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)'], ['365', '1 year (1년)'], ['730', '2 years (2년)']];
 
-export const SERVER_VERSION = 5;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
+export const SERVER_VERSION = 6;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
 
 const STEP = [
   [/credentials|username|password/, 'the bank user name and password', '은행 아이디·비밀번호를 넣는 단계'],
@@ -136,6 +137,9 @@ export function range(kind, accountId, stmtLines, today) {
   if (kind !== 'auto') return { start: shift(today, -Number(kind)), end: today };
   const last = (stmtLines || []).filter((s) => String(s.account_id) === String(accountId) && !Lg.truthy(s.deleted) && /^\d{4}-\d{2}-\d{2}$/.test(String(s.date)) && s.date <= today)
     .reduce((m, s) => (s.date > m ? s.date : m), '');
-  const start = last ? shift(last, -OVERLAP_DAYS) : shift(today, -365);
+  // 아직 확정되지 않은 거래가 있으면 그날부터 다시 읽어야 확정·취소를 알 수 있음
+  const open = (stmtLines || []).filter((s) => String(s.account_id) === String(accountId) && isPending(s) && /^\d{4}-\d{2}-\d{2}$/.test(String(s.date))).map((s) => String(s.date)).sort()[0] || '';
+  let start = last ? shift(last, -OVERLAP_DAYS) : shift(today, -365);
+  if (open && shift(open, -1) < start) start = shift(open, -1);
   return { start: start < oldest ? oldest : start, end: today };
 }

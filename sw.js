@@ -47,6 +47,7 @@ const PRECACHE = [
   './js/bankcheck.js',
   './js/bankinbox.js',
   './js/bankui.js',
+  './js/pending.js',
   './js/budget.js',
   './js/categorize.js',
   './js/charts.js',

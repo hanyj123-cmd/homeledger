@@ -11,6 +11,7 @@ import * as B from './bank.js';
 import * as M from './meta.js';
 import { bankCard } from './bankui.js';
 import * as Inbox from './bankinbox.js';
+import * as P from './pending.js';
 
 // 화면이 바뀌어도 작업 중이던 내용을 유지합니다.
 const S = {
@@ -35,7 +36,7 @@ export function queueShots(files, accountId) {
 export function queueBank(b) { reset(); S.queued = b; }
 
 export function reset() {
-  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null, queued: null, balance: '' });
+  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null, queued: null, balance: '', gone: [] });
 }
 
 export function resetIfDone() { if (S.done) reset(); }
@@ -178,6 +179,7 @@ export function render(api) {
       items: bank && S.bank.test ? [] : api.items, stmtLines: bank && S.bank.test ? [] : api.data.stmtLines, loose: image, bank,
       ignored: bank ? B.readSkips(api.data.settings, S.bank.bankAccId) : null
     });
+    S.gone = bank && !S.bank.test && S.bank.start ? P.goneLines(S.preview, api.data.stmtLines, S.accountId, new Map(api.items.map((it) => [String(it.txn.txn_id), it])), { start: S.bank.start, today: Lg.todayStr() }) : [];
     draw();
   }
 
@@ -246,16 +248,17 @@ export function render(api) {
           h('input', { type: 'text', id: 'imp-year', inputmode: 'numeric', value: S.promptYear, onchange: (e) => { S.promptYear = e.target.value; if (S.profile.year_source === 'COLUMN') S.profile.year_source = 'PROMPT'; reparse(); } })),
         h('div', { class: 'muted small' }, 'Tip: a file name like TD_2025_01.csv sets the year automatically (파일 이름에 2025_01 이 있으면 자동 인식).')));
     }
-    if (!parsed.lines.length && S.kind === 'BANK') {
+    if (!parsed.lines.length && S.kind === 'BANK' && !S.gone.length) {
       wrap.append(skippedNote() || '', h('div', { class: 'btnrow' }, h('button', { type: 'button', class: 'btn secondary', id: 'imp-back', onclick: () => { reset(); draw(); } }, 'Back (돌아가기)')));
       return wrap;
     }
-    if (!parsed.lines.length) {
+    if (!parsed.lines.length && S.kind !== 'BANK') {
       wrap.append(h('div', { class: 'card muted' }, 'No lines could be read yet (읽힌 줄이 없습니다). Adjust the column layout above (위의 열 설정을 조정하세요).'),
         skippedNote() || '');
       return wrap;
     }
     const t = totals();
+    if (S.kind === 'BANK' && S.gone.length) wrap.append(goneCard());
     const flipBox = h('label', { class: 'check' },
       h('input', { type: 'checkbox', id: 'imp-flip', checked: S.kind === 'IMAGE' || S.kind === 'BANK' ? S.imgFlip : Lg.truthy(S.profile.sign_flip), onchange: (e) => { if (S.kind === 'IMAGE' || S.kind === 'BANK') S.imgFlip = e.target.checked; else S.profile.sign_flip = e.target.checked; reparse(); } }),
       h('span', null, 'Flip sign (부호 반대로) — use if purchases show as ↑ in (사용 내역이 ↑ 로 보이면 체크)'));
@@ -287,12 +290,16 @@ export function render(api) {
   }
 
   // 은행 연결에서 이미 장부에 있거나 전에 제외한 줄 (사용자가 다시 넣기로 바꾸면 새 줄로 셈)
-  function isOld(r) { return S.kind === 'BANK' && (r.line.dup || r.line.ignored); }
-  function totals() { return L.previewTotals(S.preview.filter((r) => !isOld(r) || r.action !== 'SKIP')); }
-  function leftOut() { return S.kind === 'BANK' ? S.preview.filter((r) => r.action === 'SKIP' && !isOld(r)) : []; }
-  function canCommit(t) { return !isTest() && (t.news + t.matched > 0 || leftOut().length > 0); }
+  function isOld(r) { return S.kind === 'BANK' && !P.isNewRow(r); }
+  function totals() { return L.previewTotals(S.preview.filter((r) => !r.line.change && (!isOld(r) || r.action !== 'SKIP'))); }
+  function leftOut() { return S.kind === 'BANK' ? S.preview.filter((r) => r.action === 'SKIP' && !isOld(r) && !r.line.change) : []; }
+  // 확정되면서 바뀌었거나 사라진 거래 중 처리하기로 한 것
+  function decided() { return S.kind === 'BANK' ? S.preview.filter((r) => r.line.change && r.action !== 'SKIP').length + S.gone.filter((g) => g.action !== 'WAIT').length : 0; }
+  function canCommit(t) { return !isTest() && (t.news + t.matched > 0 || leftOut().length > 0 || decided() > 0); }
   function commitLabel(t) {
-    const n = t.news + t.matched, x = leftOut().length;
+    const n = t.news + t.matched, x = leftOut().length, c = decided();
+    if (c && !n) return 'Save ' + (c + x) + ' (' + (c + x) + '건 저장하기)';
+    if (c) return 'Import ' + n + ', update ' + c + ' (' + n + '건 가져오고 ' + c + '건 고치기)';
     return !n && x ? 'Leave out ' + x + ' (' + x + '건 제외하기)' : 'Import ' + n + ' line(s) (' + n + '건 가져오기)';
   }
   // 가계부에 거래가 하나도 없는 계좌 (방금 추가한 계좌)
@@ -302,8 +309,11 @@ export function render(api) {
     if (!isNewAcct() || !String(S.balance).trim() || !rec.counts.created) return null;   // 하나도 안 가져오면 기초잔액도 만들지 않음
     const bal = L.parseMoney(S.balance);
     if (bal === null || !Number.isFinite(bal)) throw new Error('Check the balance you typed (적은 잔액을 확인하세요)');
-    const net = rec.puts.Postings.filter((p) => String(p.account_id) === String(S.accountId)).reduce((s, p) => s + p.amount_cad, 0);
-    const amt = B.openingAmount(api.accMap.get(String(S.accountId)).type, bal, net);
+    const type = api.accMap.get(String(S.accountId)).type;
+    // 은행 잔액에 펜딩이 아직 안 들어 있으면, 펜딩은 빼고 거꾸로 계산해야 확정된 뒤에 맞음
+    const all = P.balanceHasPending(S.bank.balance, S.bank.waitingSum || 0, type);
+    const net = S.preview.filter((r) => r.action === 'NEW' && (all || !r.line.pending)).reduce((s, r) => s - r.line.amount, 0);
+    const amt = B.openingAmount(type, bal, net);
     if (!amt) return null;
     const first = S.preview.map((r) => r.line.date).sort()[0];
     const out = Lg.makeRecords(Lg.newForm({ kind: 'OPENING', date: B.dayBefore(first), amountText: String(amt), accountId: String(S.accountId), memo: 'Set from the bank balance (은행 잔액에 맞춤)' }), { accMap: api.accMap });
@@ -311,13 +321,24 @@ export function render(api) {
     return out;
   }
   function isTest() { return !!(S.bank && S.bank.test); }
+  /** 은행 목록에서 사라졌는데 확정되지도 않은 펜딩 (주유소·호텔 승인처럼 취소된 것) */
+  function goneCard() {
+    return h('section', { class: 'card', id: 'imp-gone' },
+      h('div', { class: 'row-title' }, 'No longer at the bank (은행에서 사라진 거래)'),
+      h('div', { class: 'note' }, 'These were pending and never posted, so they were probably cancelled (확정 전에 가져왔는데 확정되지 않고 없어졌어요. 취소된 거래일 수 있어요)'),
+      S.gone.map((g) => h('div', { class: 'imp-gone-row' },
+        h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, (g.item && g.item.txn.merchant) || g.stmt.description_raw), h('div', { class: 'row-sub' }, g.stmt.date + ' · ' + fmt(Math.abs(Lg.num(g.stmt.amount))))),
+        h('select', { class: 'imp-gone-act', 'aria-label': 'Action (처리)', onchange: (e) => { g.action = e.target.value; refreshSummaryOnly(); } },
+          [['WAIT', 'Decide later (나중에 정하기)'], ['DELETE', 'Remove from the ledger (가계부에서 지우기)'], ['KEEP', 'Keep it (그대로 두기)']]
+            .filter((o) => o[0] !== 'DELETE' || !(g.item && g.item.txn.receipt_id)).map((o) => h('option', { value: o[0], selected: o[0] === g.action }, o[1]))))));
+  }
   function bankHead() {
     const n = S.parsed.lines.length;
     return h('div', { class: 'card', id: 'imp-bank-head' },
       h('div', { class: 'row-title' }, S.bank.name),
       h('div', { class: 'row-sub' }, n ? n + ' transactions read (거래 ' + n + '건을 읽었어요)' : 'Nothing posted in this period (이 기간에 확정된 거래가 없어요)'),
       S.bank.loading ? h('div', { class: 'note', id: 'imp-loading', role: 'status' }, 'The bank is still sending older transactions, so this may not be all. Go back and try again later before you save (은행이 과거 거래를 아직 보내는 중이라 전부가 아닐 수 있어요. 저장하지 말고 조금 뒤에 다시 가져오세요)') : null,
-      S.bank.waiting ? h('div', { class: 'note' }, S.bank.waiting + ' still pending at the bank, they come next time (아직 확정되지 않은 ' + S.bank.waiting + '건은 다음에 들어와요)') : null,
+      S.bank.waiting ? h('div', { class: 'note', id: 'imp-pend' }, S.bank.lines.some((l) => l.pending) ? S.bank.waiting + ' pending included. Once posted they are linked by themselves, and you are asked if the amount changed (확정 전 거래 ' + S.bank.waiting + '건도 들어 있어요. 확정되면 저절로 이어지고, 금액이 바뀌면 다시 물어봐요)' : S.bank.waiting + ' pending left out (확정 전 ' + S.bank.waiting + '건은 빠져 있어요)') : null,
       isNewAcct() && n ? h('label', { class: 'field', id: 'imp-balance' },
         h('span', { class: 'lbl' }, api.accMap.get(String(S.accountId)).type === 'LIABILITY' ? 'Amount owed at the bank now (지금 은행에 갚을 금액 · 안 적어도 돼요)' : 'Balance at the bank now (지금 은행 잔액 · 안 적어도 돼요)'),
         h('input', { type: 'text', id: 'imp-bal', inputmode: 'decimal', autocomplete: 'off', value: S.balance, placeholder: '0.00', oninput: (e) => { S.balance = e.target.value; } }),
@@ -395,9 +416,11 @@ export function render(api) {
     const ln = r.line;
     const out = ln.amount > 0;
     const actions = [['NEW', 'New (신규 거래)']];
+    const ch = ln.change;
     if (r.match) actions.unshift(['MATCH', 'Link to existing (기존 거래와 연결)']);
     actions.push(['SKIP', ln.dup ? 'Skip — duplicate (중복·제외)' : 'Skip (제외)']);
     if (ln.dup) { actions.splice(0, actions.length, ['SKIP', 'Skip — already imported (이미 가져옴)'], ['NEW', 'Import anyway (그래도 가져오기)']); }
+    if (ch) actions.splice(0, actions.length, ...(ch.editable ? [['UPDATE', 'Use the new amount (새 금액으로 고치기)']] : []), ['KEEP', 'Keep my amount (적어 둔 금액 그대로)'], ['SKIP', 'Later (나중에)']);
     const tSel = targetOpts.cloneNode(true);
     tSel.value = r.target;
     tSel.className = 'imp-target';
@@ -440,9 +463,12 @@ export function render(api) {
     const el = h('div', { class: 'card imp-line' + (r.target === L.UNCATEGORIZED_ID ? ' review' : '') },
       h('div', { class: 'row-main' },
         h('div', { class: 'row-title' }, ln.merchant || '(no description)'),
-        h('div', { class: 'row-sub' }, ln.date + (ln.foreign ? ' · ' + ln.foreign.currency + ' ' + ln.foreign.amount : ''))),
+        h('div', { class: 'row-sub' }, ln.date + (ln.foreign ? ' · ' + ln.foreign.currency + ' ' + ln.foreign.amount : '')),
+        ln.pending ? h('span', { class: 'src pend' }, 'Pending (확정 전)') : null),
       h('div', { class: 'row-amt ' + (out ? 'out' : 'in') }, (out ? '↓ ' : '↑ ') + fmt(Math.abs(ln.amount))),
       matchNote,
+      ch ? h('div', { class: 'row-sub imp-change' }, 'Posted with a different amount, was ' + fmt(Math.abs(ch.from)) + ' (확정되면서 금액이 바뀌었어요. 전에는 ' + fmt(Math.abs(ch.from)) + ')') : null,
+      ch && !ch.editable ? h('div', { class: 'row-sub imp-change' }, 'This entry is split, has a receipt or is not simple, so change it by hand in the Ledger (나누었거나 영수증이 붙은 거래라 거래 탭에서 직접 고쳐 주세요)') : null,
       ln.warn ? h('div', { class: 'row-sub warn-text', style: 'color:#d9822b' }, '⚠ ' + ln.warn) : null,
       ln.dupLoose ? h('div', { class: 'row-sub' }, 'Same amount and nearly the same date as one you already imported (이미 가져온 거래와 금액이 같고 날짜가 비슷해서 제외했어요)') : null,
       h('div', { class: 'two' }, aSel, targetWrap),
@@ -470,10 +496,12 @@ export function render(api) {
       // 저장할 열 설정에는 실제로 쓴 연도 방식을 기록
       const prof = S.kind === 'IMAGE' || S.kind === 'BANK' ? null : Object.assign({}, S.profile);
       if (prof && S.parsed.lines.length && L.yearHintFromName(S.fileName) && prof.year_source !== 'COLUMN') prof.year_source = 'FILENAME';
-      const rec = L.buildRecords(S.preview, {
+      const rec = L.buildRecords(S.preview.filter((r) => !r.line.change), {
         accountId: S.accountId, accMap: api.accMap, rules: api.data.rules, profile: prof, now: Lg.nowIso()
       });
       // 이 은행 계좌가 장부의 어느 계좌인지, 부호를 뒤집었는지 기억 (다른 기기에서도 같이 씀)
+      const dec = P.decide(S.preview, S.gone, Lg.nowIso());
+      ['Postings', 'Transactions', 'StatementLines'].forEach((k) => rec.puts[k].push(...dec.puts[k]));
       const open0 = openingFor(rec);
       if (open0) { rec.puts.Postings.push(...open0.postings); rec.puts.Transactions.push(open0.txn); }
       if (S.bank) {
@@ -485,7 +513,7 @@ export function render(api) {
       }
       await sync.saveBatch(rec.puts, ['Postings', 'Transactions', 'StatementLines', 'Rules', 'ImportProfiles', 'Settings']);
       const dates = S.preview.filter((r) => r.action !== 'SKIP').map((r) => r.line.date).sort();
-      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length, bankAccId: S.bank ? S.bank.bankAccId : '', opening: open0 ? open0.txn.total_cad : null };
+      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length, bankAccId: S.bank ? S.bank.bankAccId : '', opening: open0 ? open0.txn.total_cad : null, dec: dec.counts };
       await api.reload();
       draw();
       if (rec.remember && rec.remember.length) await openRemember(api, rec.remember);
@@ -500,6 +528,7 @@ export function render(api) {
     const next = d.bankAccId ? inbox().find((b) => b.bankAccId !== d.bankAccId) : null;   // 새 거래가 남은 다음 은행 계좌
     return h('div', { class: 'card center', id: 'imp-done' },
       h('p', null, 'Imported: ' + d.counts.created + ' new, ' + d.counts.matched + ' linked, ' + d.counts.skipped + ' skipped (가져오기 완료: 신규 ' + d.counts.created + ', 연결 ' + d.counts.matched + ', 제외 ' + d.counts.skipped + ')'),
+      d.dec && d.dec.updated + d.dec.removed ? h('p', { class: 'muted', id: 'imp-dec' }, 'Updated ' + d.dec.updated + ', removed ' + d.dec.removed + ' (금액 고침 ' + d.dec.updated + ', 지움 ' + d.dec.removed + ')') : null,
       typeof d.opening === 'number' ? h('p', { class: 'muted', id: 'imp-opened' }, 'Opening balance set to ' + fmt(d.opening) + ' (기초잔액을 ' + fmt(d.opening) + ' 로 맞췄어요)') : null,
       d.review ? h('p', { class: 'muted' }, d.review + ' line(s) are Uncategorized (미분류 ' + d.review + '건) — search "Uncategorized" in Transactions to fix (거래 탭에서 검색해 고치세요).') : null,
       h('div', { class: 'btnrow' },

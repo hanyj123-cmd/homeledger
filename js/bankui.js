@@ -145,7 +145,7 @@ export function bankCard(api) {
       const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
       if (!test && String(saved.acct || '') !== cur) await api.saveMap(a.id, cur);   // 짝을 기억해야 새 거래를 저절로 확인할 수 있음
       S.busy = '';
-      api.onLines({ lines: d.lines, waiting: d.waiting, loading: !!d.loading, balance: d.balance, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
+      api.onLines({ lines: d.lines, waiting: d.waiting, waitingSum: (saved.flip ? -1 : 1) * (d.waitingSum || 0), start: r.start, loading: !!d.loading, balance: d.balance, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
     });
     return h('div', { class: 'bank-row' },
       h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, title), sel),
