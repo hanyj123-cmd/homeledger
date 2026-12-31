@@ -64,6 +64,7 @@ const PRECACHE = [
   './js/receiptui.js',
   './js/receipts.js',
   './js/rememberui.js',
+  './js/reconcile.js',
   './js/reports.js',
   './js/sheets.js',
   './js/store.js',

@@ -11,6 +11,9 @@ import { lineChart, barChart, donut, hbars, compact } from './charts.js';
 import * as F from './wealth-forms.js';
 import * as BC from './bankcheck.js';
 import * as Inbox from './bankinbox.js';
+import * as B from './bank.js';
+import * as RC from './reconcile.js';
+import { getMeta, setMeta } from './store.js';
 import { startLink } from './bankui.js';
 
 const TABS = [['overview', 'Overview', '개요'], ['bank', 'Bank', '은행'], ['assets', 'Assets', '자산'], ['loans', 'Loans', '대출'], ['debts', 'Debts', '부채'], ['stocks', 'Stocks', '주식'], ['accrued', 'Accrued', '미지급']];
@@ -38,7 +41,7 @@ const looksLikeCar = (a) => /CAR|VEHICLE|SUV|AUTO|TRUCK|CIVIC|HONDA|TOYOTA/i.tes
 export function render(api) {
   const { h, fmt, state } = api;
   const ws = state.wl || (state.wl = {});
-  ['edit', 'years', 'extra', 'msg', 'pick', 'open'].forEach((k) => { if (!ws[k]) ws[k] = {}; });
+  ['edit', 'years', 'extra', 'msg', 'pick', 'open', 'recon'].forEach((k) => { if (!ws[k]) ws[k] = {}; });
   if (!ws.tab) ws.tab = 'overview';
   const month = state.month;
   const prevMonth = L.shiftMonth(month, -1);
@@ -278,9 +281,15 @@ export function render(api) {
       if (x.state === 'left') return 'The rest is what you left out when importing, ' + d + ' (나머지 ' + d + ' 는 가져올 때 제외한 거래예요)';
       if (x.state === 'valued') return 'This account uses a calculated value, not the transactions (이 계좌는 거래가 아니라 시세나 상환표로 계산한 값을 써요)';
       if (x.state === 'none') return 'The bank gave no CAD balance (은행이 캐나다 달러 잔액을 주지 않았어요)';
-      const base = x.newN ? 'Even after the ' + x.newN + ' new transactions, ' + d + ' is unexplained (새 거래 ' + x.newN + '건을 가져와도 ' + d + ' 가 안 맞아요)' : d + ' is unexplained (' + d + ' 가 안 맞아요)';
+      const base = x.newN ? 'Even after the ' + x.newN + ' new transactions, ' + d + ' is unexplained (새 거래 ' + x.newN + '건을 가져와도 ' + d + ' 가 안 맞아요)' : 'Off by ' + d + ' (' + d + ' 가 안 맞아요)';
       return base;
     };
+    const offs = v.rows.filter((x) => x.state === 'off');
+    if (offs.length) wrap.append(h('section', { class: 'card wl-card', id: 'wl-b-auto' },
+      el('div', 'wl-head', el('div', 'ti', sectTitle('Find what is wrong', '안 맞는 이유 찾기')), btn('Find all (모두 찾기)', async () => { for (const x of offs) await findCause(x.bankAccId, v); }, { id: 'wl-b-findall', class: 'btn' })),
+      note('Compares every bank transaction with the ledger, one by one, and lists what is missing, doubled or different. Nothing changes until you press fix (은행 거래와 가계부를 한 건씩 맞대서 빠진 것, 두 번 들어간 것, 금액이 다른 것을 찾아요. 고치기를 누르기 전에는 아무것도 바뀌지 않아요)')));
+    if (ws.undo === undefined) { ws.undo = null; getMeta('reconUndo').then((u) => { if (u) { ws.undo = u; if (ws.tab === 'bank') paint(); } }).catch(() => {}); }
+    if (ws.undo) wrap.append(undoCard());
     const list = el('div', 'wl-debtgrid');
     const order = { off: 0, new: 1, left: 2, pending: 3, valued: 4, known: 5, none: 6, ok: 7 };
     v.rows.slice().sort((a, b) => order[a.state] - order[b.state] || Math.abs(b.rest) - Math.abs(a.rest)).forEach((x) => {
@@ -293,15 +302,17 @@ export function render(api) {
         acts.push(btn('I know why (알고 있어요)', () => save(BC.ackRow(api.data.settings, x.acct, x.rest, L.nowIso()), 'Saved. You are told again only if it changes (저장했어요. 차이가 달라지면 다시 알려 드려요)'), { class: 'btn secondary sm wl-b-ack' }));
       }
       if (x.state === 'known') acts.push(btn('Tell me again (다시 알려 주기)', () => save(BC.ackRow(api.data.settings, x.acct, null, L.nowIso()), 'Saved (저장했어요)')));
+      const rc = ws.recon[x.acct];
+      if (x.state !== 'none' && x.state !== 'valued' && !rc) acts.push(btn('Find the cause (원인 찾기)', () => findCause(x.bankAccId, v), { class: 'btn sm wl-b-find' }));
       const text = why(x);
       const hint = x.state !== 'off' || !x.hint ? null : x.hint.kind === 'extra'
         ? note(x.hint.date + ' ' + x.hint.merchant + ' ', h('span', null, 'is the same amount and only in the ledger. Is it a duplicate? (가계부에만 있고 금액이 똑같아요. 두 번 들어간 거래인지 확인해 보세요)'))
         : note('This account has no opening balance, which is the usual reason (이 계좌에는 기초잔액이 없어요. 보통 이것 때문이에요)');
-      list.append(h('section', { class: 'card wl-card', 'data-acct': x.acct, 'data-state': x.state },
+      list.append(h('section', { class: 'card wl-card' + (rc ? ' wl-b-wide' : ''), 'data-acct': x.acct, 'data-state': x.state },
         el('div', 'wl-head', el('div', 'ti', h('b', null, name(x.acct)), el('span', 'sub', entry ? entry.name.split(' · ').slice(0, 2).join(' · ') : '')),
           el('span', 'pillt wl-b-st ' + x.state, t[0] + ' (' + t[1] + ')')),
         x.bank === null ? null : el('div', 'wl-kvs', kv('Bank (은행)', signed(x.bank)), kv('Ledger (가계부)', signed(x.ledger)), kv('Difference (차이)', signed(x.diff))),
-        text ? note(text) : null, hint, acts.length ? el('div', 'btnrow', ...acts) : null));
+        text ? note(text) : null, hint, acts.length ? el('div', 'btnrow', ...acts) : null, rc ? reconPanel(x, rc) : null));
     });
     wrap.append(list);
 
@@ -338,6 +349,113 @@ export function render(api) {
     if (card.childNodes.length === 1) card.append(note('No card or loan is connected (연결된 카드나 대출이 없어요)'));
     wrap.append(card);
     return wrap;
+  }
+
+  // ── 대조(리콘사일): 은행 거래를 처음부터 다시 읽어 한 건씩 맞대 봅니다
+  async function findCause(bankAccId, v) {
+    const e = v.list.find((y) => y.bankAccId === bankAccId);
+    if (!e || (ws.recon[e.acct] && ws.recon[e.acct].busy)) return;
+    ws.recon[e.acct] = { busy: true }; repaint();
+    try {
+      const p = RC.period(api.items, e.acct, today);
+      const d = await B.call('bankTxns', { itemId: e.itemId, accountId: bankAccId, start: F.addDays(p.start, -7), end: p.end });
+      if (d.loading) throw new Error('The bank is still sending older transactions. Try again later (은행이 과거 거래를 아직 보내는 중이에요. 조금 뒤에 다시 해 주세요)');
+      ws.recon[e.acct] = { bank: { lines: d.lines, balance: d.balance, start: p.start }, bankAccId, flip: e.flip, pick: {}, more: {}, opening: false };
+    } catch (err) { ws.recon[e.acct] = { err: (err && err.message) || String(err) }; }
+    repaint();
+  }
+  function repaint() { if (state.tab === 'wealth' && ws.tab === 'bank') api.rerender(); }
+
+  function reconPanel(x, rc) {
+    const box = el('div', 'wl-rc');
+    const btn = (label, onclick, o) => h('button', Object.assign({ type: 'button', class: 'btn secondary sm', onclick }, o || {}), label);
+    const close = () => { delete ws.recon[x.acct]; paint(); };
+    if (rc.busy) { box.append(note('Comparing with the bank… (은행과 맞대 보는 중)')); return box; }
+    if (rc.err) { box.append(h('div', { class: 'err', role: 'alert' }, rc.err), el('div', 'btnrow', btn('Close (닫기)', close))); return box; }
+    const cx = { acct: x.acct, flip: rc.flip, items: api.items, accMap, data: api.data, today, skips: B.readSkips(api.data.settings, rc.bankAccId) };
+    // 그사이 동기화로 장부가 바뀌었으면 다시 계산 (고른 것은 유지)
+    if (rc.of !== api.data) { rc.rec = RC.reconcile(rc.bank, cx); rc.of = api.data; }
+    const rec = rc.rec;
+    const all = rec.missing.concat(rec.extra, rec.amount);
+    all.forEach((y) => { if (rc.pick[y.id] !== undefined) y.on = rc.pick[y.id]; });
+    const foot = el('div', 'wl-rc-foot');
+    const drawFoot = () => {
+      const o = RC.outcome(rec), open = RC.openingOf(api.items, x.acct, rec.type), big = Math.abs(o.rest) >= 0.005;
+      const undecided = all.filter((y) => !y.on && !y.recent && y.why !== 'ignored').length;
+      const left = big && rc.opening ? 0 : o.rest, n = o.n + (big && rc.opening ? 1 : 0);
+      foot.replaceChildren(...[
+        big && undecided ? note(undecided + ' above are not ticked. Look at them first, the difference may be there (위에 체크하지 않은 ' + undecided + '건이 있어요. 차이가 거기에 있을 수 있으니 먼저 확인하세요)') : null,
+        big ? h('label', { class: 'check wl-rc-open' }, h('input', { type: 'checkbox', checked: rc.opening, onchange: (e) => { rc.opening = e.target.checked; drawFoot(); } }),
+          h('span', null, (undecided ? 'If they are right as they are, change the opening balance from ' : 'The other ' + signed(o.rest) + ' is from before ' + rec.start + '. Change the opening balance from ') + signed(open) + ' to ' + signed(L.round(open + o.rest, 2)) + (undecided ? ' (그대로가 맞다면 기초잔액을 ' : ' (나머지 ' + signed(o.rest) + ' 는 ' + rec.start + ' 이전에 생긴 차이예요. 기초잔액을 ') + signed(open) + ' 에서 ' + signed(L.round(open + o.rest, 2)) + ' 로 바꾸기)')) : null,
+        el('div', 'wl-kvs', kv('Ledger after (고친 뒤 가계부)', signed(L.round(o.after + (big && rc.opening ? o.rest : 0), 2))), o.target === null ? null : kv('Should be (맞아야 할 금액)', signed(o.target)), kv('Still off (남는 차이)', signed(left))),
+        el('div', 'btnrow',
+          h('button', { type: 'button', class: 'btn wl-rc-fix', disabled: !n && !rec.links.length, onclick: (e) => apply(x, rc, cx, e.currentTarget) }, n ? 'Fix ' + n + ' (고른 ' + n + '건 고치기)' : 'Link matches (맞는 거래 이어 두기)'),
+          btn('Close (닫기)', close, { class: 'btn secondary' }))].filter(Boolean));
+    };
+    box.append(el('p', 'wl-p', rec.matched + ' of ' + rec.bankN + ' bank transactions match, since ' + rec.start + ' (' + rec.start + ' 부터 은행 거래 ' + rec.bankN + '건 중 ' + rec.matched + '건이 맞아요)'));
+    if (!all.length) box.append(note('Every transaction in this period matches (이 기간의 거래는 모두 맞아요)'));
+    const group = (key, title, rows, info) => {
+      if (!rows.length) return;
+      const sorted = rows.slice().sort((a, b) => (b.on - a.on) || (dateOf(b) < dateOf(a) ? -1 : 1)), cap = rc.more[key] ? sorted.length : 12;
+      box.append(el('div', 'wl-rc-h', h('b', null, title), el('span', 'wl-s', info)));
+      box.append(el('div', 'wl-list', sorted.slice(0, cap).map((y) => itemRow(y))));
+      if (sorted.length > cap) box.append(el('div', 'btnrow', btn('Show all ' + sorted.length + ' (' + sorted.length + '건 모두 보기)', () => { rc.more[key] = true; paint(); })));
+    };
+    const dateOf = (y) => (y.item ? y.item.txn.date : y.b.ln.date);
+    const itemRow = (y) => {
+      const out = y.kind === 'missing' ? y.b.ln.amount > 0 : null;
+      const nameOf = y.item ? y.item.txn.merchant || y.item.txn.memo || y.item.desc.categoryName : y.b.ln.merchant || y.b.ln.description;
+      const amt = y.kind === 'amount' ? fmt(Math.abs(y.from)) + ' → ' + fmt(Math.abs(y.to)) : y.kind === 'missing' ? (out ? '↓ ' : '↑ ') + fmt(Math.abs(y.b.ln.amount)) : fmt(Math.abs(y.effect));
+      const whys = [];
+      if (y.kind === 'missing') {
+        const cat = accMap.get(String(y.b.r.target));
+        if (cat) whys.push(cat.name);
+        if (y.why === 'ignored') whys.push(h('span', { class: 'warn-text' }, 'left out before (전에 제외했어요)'));
+        if (y.why === 'deleted') whys.push(h('span', { class: 'warn-text' }, 'deleted before (전에 지웠어요)'));
+        if (y.why === 'elsewhere') whys.push(h('span', { class: 'warn-text' }, L.accLabel(y.near) + ' '), h('span', { class: 'warn-text' }, 'has the same one (이 계좌에 같은 거래가 있어요)'));
+      }
+      if (y.kind === 'extra') {
+        whys.push(y.twin ? h('span', null, 'entered twice, the other is ' + y.twin.txn.date + ' (두 번 들어갔어요. 다른 하나는 ' + y.twin.txn.date + ')') : h('span', { class: 'warn-text' }, y.recent ? 'may not be at the bank yet (은행에 아직 안 떴을 수 있어요)' : 'the bank does not have this (은행에 없는 거래예요. 직접 확인하세요)'));
+        if (y.cross.length) whys.push(h('span', { class: 'warn-text' }, y.cross.map((a) => L.accLabel(a)).join(', ') + ' '), h('span', { class: 'warn-text' }, 'changes too (이 계좌 잔액도 같이 바뀌어요)'));
+      }
+      if (y.kind === 'amount' && !y.editable) whys.push(h('span', { class: 'warn-text' }, 'change it by hand (직접 고쳐 주세요)'));
+      const ck = h('input', { type: 'checkbox', checked: y.on, disabled: y.kind === 'amount' && !y.editable, 'aria-label': dateOf(y) + ' ' + nameOf, onchange: (e) => { y.on = e.target.checked; rc.pick[y.id] = y.on; drawFoot(); } });
+      return el('div', 'wl-rc-row', h('label', { class: 'wl-rc-ck' }, ck), el('span', 'mid', el('span', 't', nameOf), el('span', 's', dateOf(y)), whys.length ? el('span', 's wl-rc-why', whys.flatMap((w, i) => (i ? [' · ', w] : [w]))) : null),
+        el('span', 'wl-rc-amt', amt), y.item ? btn('Open (열기)', () => api.openForm(String(y.item.txn.txn_id)), { class: 'btn secondary sm wl-rc-go' }) : null);
+    };
+    group('m', 'Only at the bank (은행에만 있어요) ', rec.missing, rec.missing.length + ' to add (가계부에 넣기 ' + rec.missing.length + '건)');
+    group('x', 'Only in the ledger (가계부에만 있어요) ', rec.extra, rec.extra.length + ', checked ones are deleted (' + rec.extra.length + '건. 체크하면 지워요)');
+    group('a', 'Different amount (금액이 달라요) ', rec.amount, rec.amount.length + ', changed to the bank amount (' + rec.amount.length + '건. 은행 금액으로 고쳐요)');
+    drawFoot();
+    box.append(foot);
+    return box;
+  }
+
+  async function apply(x, rc, cx, b) {
+    b.disabled = true;
+    try {
+      const now = L.nowIso(), n = RC.outcome(rc.rec).n;
+      const puts = RC.fix(rc.rec, cx, { now, opening: rc.opening });
+      const snap = RC.snapshot(puts, api.data, { acct: x.acct, at: Date.now(), n: n + (rc.opening ? 1 : 0) });
+      await setMeta('reconUndo', snap);      // 되돌릴 수 있게 먼저 적어 둔 다음 저장
+      ws.undo = snap;
+      delete ws.recon[x.acct];
+      await api.saveBatch(puts, ['Postings', 'Transactions', 'StatementLines']);
+      api.toast('Fixed (고쳤어요)');
+    } catch (e) { b.disabled = false; api.toast('Could not fix (고치지 못했어요): ' + ((e && e.message) || e)); }
+  }
+  function undoCard() {
+    const u = ws.undo, a = accMap.get(String(u.acct));
+    return h('section', { class: 'card wl-card', id: 'wl-b-undo' }, el('div', 'wl-head', el('div', 'ti', h('b', null, a ? L.accLabel(a) : u.acct), el('span', 'sub', 'Fixed ' + u.n + ' (' + u.n + '건을 고쳤어요)')),
+      el('div', 'btnrow', h('button', { type: 'button', class: 'btn secondary sm', id: 'wl-b-undo-go', onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try {
+          const r = RC.undo(u, api.data, L.nowIso());
+          await setMeta('reconUndo', null); ws.undo = null;
+          await api.saveBatch(r.puts, ['Postings', 'Transactions', 'StatementLines']);
+          api.toast(r.skipped ? 'Undone, except ' + r.skipped + ' you changed since (되돌렸어요. 그 뒤에 고치신 ' + r.skipped + '건은 그대로 뒀어요)' : 'Undone (되돌렸어요)');
+        } catch (err) { api.toast('Could not undo (되돌리지 못했어요): ' + ((err && err.message) || err)); }
+      } }, 'Undo (되돌리기)'), h('button', { type: 'button', class: 'btn secondary sm', onclick: async () => { ws.undo = null; try { await setMeta('reconUndo', null); } catch (e) { /* 다음에 다시 보일 뿐 */ } paint(); } }, 'OK (확인)'))));
   }
 
   // ═════════════════════ 자산 (집·차) ═════════════════════
