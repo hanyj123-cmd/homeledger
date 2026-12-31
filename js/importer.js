@@ -621,7 +621,8 @@ export function buildPreview(parsedLines, ctx) {
     if (!target || !ctx.accMap.has(target) || target === accountId) { target = ctx.accMap.has(UNCATEGORIZED_ID) ? UNCATEGORIZED_ID : ''; source = ''; }
     const m = mById.get(ln) || null;
     let action = 'NEW';
-    if (ln.dup) action = 'SKIP';
+    ln.ignored = !ln.dup && !!(ln.bankId && ctx.ignored && ctx.ignored.has(ln.bankId));   // 전에 제외한 은행 거래
+    if (ln.dup || ln.ignored) action = 'SKIP';
     else if (m && m.score >= AUTO_MATCH_SCORE) action = 'MATCH';
     return { line: ln, action, target, source, confidence: source && g ? g.confidence : 0, ruleId: g && g.ruleId ? g.ruleId : '', match: m, touched: false, original: target };
   });

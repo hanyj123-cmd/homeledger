@@ -4,6 +4,7 @@ import * as L from './ledger.js';
 import * as sync from './sync.js';
 import * as auth from './auth.js';
 import * as importui from './importui.js';
+import * as inbox from './bankinbox.js';
 import * as reports from './reports.js';
 import * as receiptui from './receiptui.js';
 import * as activity from './activity.js';
@@ -191,12 +192,40 @@ export async function init() {
   $('drawer-scrim')?.addEventListener('click', () => drill.close());
   onLayout(() => { if (state.d) renderAll(); });
   sync.onStatus(renderChip);
-  sync.onData(async () => { await reload(); renderBody(); autoTasks(true); });   // 이체 자동 연결 · 급여일 연동 입력 (동기화·가져오기 후)
-  auth.onAuth(() => { sync.refreshStatus().then(renderChip); });
+  sync.onData(async () => { await reload(); renderBody(); autoTasks(true); checkBank(); });   // 이체 자동 연결 · 급여일 연동 입력 (동기화·가져오기 후)
+  auth.onAuth(() => { sync.refreshStatus().then(renderChip); checkBank(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkBank(); });
+  setInterval(checkBank, 30 * 60e3);
   await reload();
   await sync.refreshStatus();
   renderAll();
   autoTasks();   // 이체 자동 연결 · 급여일 연동 입력 (처음 불러온 뒤)
+  checkBank();
+}
+// 은행 연결: 새 거래를 확인하고, 알릴 내용이 바뀌었을 때만 화면을 다시 그림 (장부에는 쓰지 않음)
+let bankSeen = '';
+async function checkBank() {
+  if (!state.d || document.visibilityState === 'hidden') return;
+  try {
+    await inbox.check(() => state.data);
+    const k = inbox.pending(state.data, state.d.items, state.d.accMap).map((b) => b.bankAccId + b.count).join() + '|' + inbox.loginNeeded().join();
+    if (k !== bankSeen) { bankSeen = k; if (state.tab === 'summary' || state.tab === 'txns') renderBody(); }
+  } catch (e) { console.error(e); }
+}
+/** 요약 · 거래 탭 위쪽: 은행에서 들어온 새 거래 / 다시 로그인 알림 */
+function bankNotice(v) {
+  const list = inbox.pending(state.data, state.d.items, state.d.accMap);
+  const n = list.reduce((s, b) => s + b.count, 0);
+  const login = inbox.loginNeeded();
+  const go = (b) => { if (b) importui.queueBank(b); else importui.reset(); state.tab = 'import'; drill.close(); renderAll(); };
+  const add = [];
+  if (n) add.push(h('button', { type: 'button', class: 'xf-notice', id: 'bank-notice', onclick: () => go(list[0]) },
+    icon('import', 20), h('span', null, n + ' new from your bank (은행에서 온 새 거래 ' + n + '건 확인하기)'), icon('right', 18)));
+  if (login.length) add.push(h('button', { type: 'button', class: 'xf-notice', id: 'bank-relogin', onclick: () => go(null) },
+    icon('accounts', 20), h('span', null, login.join(', ') + ': '), h('span', null, 'sign in to the bank again (은행에 다시 로그인해 주세요)'), icon('right', 18)));
+  if (!add.length) return;
+  const pg = v.querySelector('.page');
+  (pg || v).prepend(...add);
 }
 const xferApi = () => ({ h, toast, state, reload, renderBody });
 // 자동 작업은 차례로 (같은 시트를 동시에 쓰지 않도록)
@@ -279,6 +308,7 @@ function renderPage(mod, fallback) {
   if (!state.data.accounts.length) { v.append(emptyState()); return; }
   try {
     v.append(mod.render(pageApi()));
+    if (state.tab === 'summary') bankNotice(v);
   } catch (e) {
     console.error(e);
     if (fallback) { fallback(); return; }
@@ -328,6 +358,7 @@ function renderTxns() {
     drillApi
   }));
   xferNotice(v);
+  bankNotice(v);
 }
 
 /** 거래 탭 위쪽: 이체로 보이는 거래가 있으면 알림 (누르면 확인 창) */

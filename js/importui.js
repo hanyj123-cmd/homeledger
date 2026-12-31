@@ -9,6 +9,7 @@ import { CONFIG } from './config.js';
 import * as R from './receipts.js';
 import * as B from './bank.js';
 import { bankCard } from './bankui.js';
+import * as Inbox from './bankinbox.js';
 
 // 화면이 바뀌어도 작업 중이던 내용을 유지합니다.
 const S = {
@@ -29,8 +30,11 @@ export function queueShots(files, accountId) {
   S.accountId = String(accountId || S.accountId || lastShotAcct() || '');
 }
 
+/** "새 거래 n건" 알림에서 넘어온 계좌를 바로 미리보기로 */
+export function queueBank(b) { reset(); S.queued = b; }
+
 export function reset() {
-  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null });
+  Object.assign(S, { fileName: '', kind: '', rows: [], profile: null, profileFrom: '', parsed: null, preview: [], busy: false, error: '', done: null, aiBusy: false, aiMsg: '', imgRaw: [], imgFlip: false, reading: '', pending: null, bank: null, queued: null });
 }
 
 export function resetIfDone() { if (S.done) reset(); }
@@ -43,8 +47,8 @@ export function render(api) {
   const { h, fmt } = api;
   const root = h('div', { id: 'import-root' });
   if (S.pending && S.accountId && !api.accMap.has(String(S.accountId))) S.accountId = '';
-  S.live = { draw, showBank };
-  draw();
+  S.live = { draw, showBank, inbox };
+  if (S.queued) showBank(S.queued); else draw();
   if (S.pending && S.accountId) { const fs = S.pending; S.pending = null; onImages(fs); }
   return root;
 
@@ -54,6 +58,8 @@ export function render(api) {
     if (S.done) { root.append(doneCard()); return; }
     if (S.kind !== 'BANK') root.append(bankCard({
       h, toast: api.toast, accounts: moneyAccounts(), settings: api.data.settings, stmtLines: api.data.stmtLines,
+      saveMap: (id, acct) => sync.saveBatch({ Settings: [B.mapRow(api.data.settings, id, { acct }, Lg.nowIso())] }, ['Settings']),
+      checkAll: async () => { await Inbox.check(() => api.data, { force: true }); return S.live.inbox(); },
       redraw: () => S.live.draw(), onLines: (b) => S.live.showBank(b)
     }), pickCard());
     if (S.error) root.append(h('div', { class: 'err', role: 'alert', id: 'imp-err' }, S.error));
@@ -68,6 +74,8 @@ export function render(api) {
     S.bank = b; S.kind = 'BANK'; S.fileName = b.name; S.accountId = b.accountId; S.imgFlip = !!b.flip;
     reparse();
   }
+
+  function inbox() { return Inbox.pending(api.data, api.items, api.accMap); }
 
   function moneyAccounts() { return api.accounts.filter(Lg.isMoneyAccount); }
 
@@ -158,7 +166,8 @@ export function render(api) {
     S.parsed = parsed;
     S.preview = L.buildPreview(parsed.lines, {
       accountId: S.accountId, accMap: api.accMap, accounts: api.accounts, rules: api.data.rules, 
-      items: bank && S.bank.test ? [] : api.items, stmtLines: bank && S.bank.test ? [] : api.data.stmtLines, loose: image, bank
+      items: bank && S.bank.test ? [] : api.items, stmtLines: bank && S.bank.test ? [] : api.data.stmtLines, loose: image, bank,
+      ignored: bank ? B.readSkips(api.data.settings, S.bank.bankAccId) : null
     });
     draw();
   }
@@ -237,7 +246,7 @@ export function render(api) {
         skippedNote() || '');
       return wrap;
     }
-    const t = L.previewTotals(S.preview);
+    const t = totals();
     const flipBox = h('label', { class: 'check' },
       h('input', { type: 'checkbox', id: 'imp-flip', checked: S.kind === 'IMAGE' || S.kind === 'BANK' ? S.imgFlip : Lg.truthy(S.profile.sign_flip), onchange: (e) => { if (S.kind === 'IMAGE' || S.kind === 'BANK') S.imgFlip = e.target.checked; else S.profile.sign_flip = e.target.checked; reparse(); } }),
       h('span', null, 'Flip sign (부호 반대로) — use if purchases show as ↑ in (사용 내역이 ↑ 로 보이면 체크)'));
@@ -254,16 +263,28 @@ export function render(api) {
     const list = h('div', { id: 'imp-lines' });
     const targetOpts = buildTargetOptions();
     const selects = new Map();
-    S.preview.forEach((r, i) => list.append(lineRow(r, i, targetOpts, selects)));
+    // 은행 연결은 겹치는 날짜를 매번 다시 읽으므로, 이미 있는 거래는 접어 둡니다
+    const old = [];
+    S.preview.forEach((r, i) => { const el = lineRow(r, i, targetOpts, selects); if (isOld(r)) old.push(el); else list.append(el); });
+    if (S.kind === 'BANK' && !list.childNodes.length) list.append(h('p', { class: 'card center', id: 'imp-none' }, 'No new transactions (새 거래가 없어요)'));
     wrap.append(list);
+    if (old.length) wrap.append(h('details', { class: 'note', id: 'imp-old' }, h('summary', null, 'Already in the ledger or left out before: ' + old.length + ' (이미 있거나 전에 제외한 거래 ' + old.length + '건)'), old));
     wrap.append(h('div', { class: 'err', id: 'imp-commit-err', role: 'alert' }),
       h('div', { class: 'btnrow' },
-        h('button', { type: 'button', class: 'btn', id: 'imp-commit', disabled: t.news + t.matched === 0 || isTest(), onclick: onCommit },
-          'Import ' + (t.news + t.matched) + ' line(s) (' + (t.news + t.matched) + '건 가져오기)'),
+        h('button', { type: 'button', class: 'btn', id: 'imp-commit', disabled: !canCommit(t), onclick: onCommit }, commitLabel(t)),
         h('button', { type: 'button', class: 'btn secondary', onclick: () => { reset(); draw(); } }, 'Cancel (취소)')));
     return wrap;
   }
 
+  // 은행 연결에서 이미 장부에 있거나 전에 제외한 줄 (사용자가 다시 넣기로 바꾸면 새 줄로 셈)
+  function isOld(r) { return S.kind === 'BANK' && (r.line.dup || r.line.ignored); }
+  function totals() { return L.previewTotals(S.preview.filter((r) => !isOld(r) || r.action !== 'SKIP')); }
+  function leftOut() { return S.kind === 'BANK' ? S.preview.filter((r) => r.action === 'SKIP' && !isOld(r)) : []; }
+  function canCommit(t) { return !isTest() && (t.news + t.matched > 0 || leftOut().length > 0); }
+  function commitLabel(t) {
+    const n = t.news + t.matched, x = leftOut().length;
+    return !n && x ? 'Leave out ' + x + ' (' + x + '건 제외하기)' : 'Import ' + n + ' line(s) (' + n + '건 가져오기)';
+  }
   function isTest() { return !!(S.bank && S.bank.test); }
   function bankHead() {
     const n = S.parsed.lines.length;
@@ -401,11 +422,11 @@ export function render(api) {
   }
 
   function refreshSummaryOnly() {
-    const t = L.previewTotals(S.preview);
+    const t = totals();
     const sum = root.querySelector('#imp-sum');
     if (sum) sum.textContent = sumText(t);
     const b = root.querySelector('#imp-commit');
-    if (b) { b.disabled = t.news + t.matched === 0 || isTest(); b.textContent = 'Import ' + (t.news + t.matched) + ' line(s) (' + (t.news + t.matched) + '건 가져오기)'; }
+    if (b) { b.disabled = !canCommit(t); b.textContent = commitLabel(t); }
   }
 
   async function onCommit() {
@@ -423,10 +444,16 @@ export function render(api) {
         accountId: S.accountId, accMap: api.accMap, rules: api.data.rules, profile: prof, now: Lg.nowIso()
       });
       // 이 은행 계좌가 장부의 어느 계좌인지, 부호를 뒤집었는지 기억 (다른 기기에서도 같이 씀)
-      if (S.bank) rec.puts.Settings = [B.mapRow(api.data.settings, S.bank.bankAccId, { acct: String(S.accountId), flip: !!S.imgFlip }, Lg.nowIso())];
+      if (S.bank) {
+        const id = S.bank.bankAccId;
+        const back = S.preview.filter((r) => r.line.ignored && r.action !== 'SKIP').map((r) => r.line.bankId);
+        rec.puts.Settings = [B.mapRow(api.data.settings, id, { acct: String(S.accountId), flip: !!S.imgFlip }, Lg.nowIso()),
+          B.skipRow(api.data.settings, id, leftOut().map((r) => r.line.bankId), back, Lg.nowIso())].filter(Boolean);
+        rec.counts.skipped = leftOut().length;
+      }
       await sync.saveBatch(rec.puts, ['Postings', 'Transactions', 'StatementLines', 'Rules', 'ImportProfiles', 'Settings']);
       const dates = S.preview.filter((r) => r.action !== 'SKIP').map((r) => r.line.date).sort();
-      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length };
+      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length, bankAccId: S.bank ? S.bank.bankAccId : '' };
       await api.reload();
       draw();
       if (rec.remember && rec.remember.length) await openRemember(api, rec.remember);
@@ -438,11 +465,13 @@ export function render(api) {
 
   function doneCard() {
     const d = S.done;
+    const next = d.bankAccId ? inbox().find((b) => b.bankAccId !== d.bankAccId) : null;   // 새 거래가 남은 다음 은행 계좌
     return h('div', { class: 'card center', id: 'imp-done' },
       h('p', null, 'Imported: ' + d.counts.created + ' new, ' + d.counts.matched + ' linked, ' + d.counts.skipped + ' skipped (가져오기 완료: 신규 ' + d.counts.created + ', 연결 ' + d.counts.matched + ', 제외 ' + d.counts.skipped + ')'),
       d.review ? h('p', { class: 'muted' }, d.review + ' line(s) are Uncategorized (미분류 ' + d.review + '건) — search "Uncategorized" in Transactions to fix (거래 탭에서 검색해 고치세요).') : null,
       h('div', { class: 'btnrow' },
-        h('button', { type: 'button', class: 'btn', id: 'imp-view', onclick: () => { const m = d.month; reset(); api.goToTxns(m); } }, 'View transactions (거래 보기)'),
+        next ? h('button', { type: 'button', class: 'btn', id: 'imp-next', onclick: () => showBank(next) }, 'Next account, ' + next.count + ' new (다음 계좌 새 거래 ' + next.count + '건)') : null,
+        h('button', { type: 'button', class: next ? 'btn secondary' : 'btn', id: 'imp-view', onclick: () => { const m = d.month; reset(); api.goToTxns(m); } }, 'View transactions (거래 보기)'),
         h('button', { type: 'button', class: 'btn secondary', id: 'imp-another', onclick: () => { reset(); draw(); } }, 'Import another (다른 파일 가져오기)')));
   }
 }

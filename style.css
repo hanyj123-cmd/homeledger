@@ -2586,3 +2586,6 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; justif
 .bank-test { margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: var(--tint); color: var(--green-ink); font-size: 0.78rem; font-weight: 500; }
 .bank-card .row-title, #imp-bank-head .row-title { white-space: normal; overflow-wrap: anywhere; }   /* 끝 4자리가 잘리지 않게 */
 @media (max-width: 640px) { .imp-page .stat { padding-left: 10px; padding-right: 8px; } .imp-page .stat-v { font-size: 0.92rem; } }
+#bank-relogin span:first-of-type { flex: none; }
+.bank-all { margin: 0 0 4px; }
+#imp-old > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }

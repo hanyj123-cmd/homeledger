@@ -44,6 +44,7 @@ const PRECACHE = [
   './js/ai.js',
   './js/auth.js',
   './js/bank.js',
+  './js/bankinbox.js',
   './js/bankui.js',
   './js/budget.js',
   './js/categorize.js',

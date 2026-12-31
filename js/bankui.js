@@ -1,5 +1,5 @@
 // 가져오기 화면의 "은행 연결" 카드. importui.js 에서 bankCard(api) 로 불러 씁니다.
-//   api = { h, toast, accounts, settings, stmtLines, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
+//   api = { h, toast, accounts, settings, stmtLines, saveMap(은행 계좌 id, 장부 계좌 id), checkAll() → 새 거래 목록, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
 import * as B from './bank.js';
 import * as Lg from './ledger.js';
 import { getToken } from './auth.js';
@@ -83,6 +83,15 @@ export function bankCard(api) {
     add(h('label', { class: 'field bank-range' }, h('span', { class: 'lbl' }, 'Period (기간)'),
       h('select', { id: 'bank-range', onchange: (e) => { S.range = e.target.value; } }, B.RANGES.map((r) => h('option', { value: r[0], selected: r[0] === S.range }, r[1])))));
   }
+  const mapped = items.some((it) => it.env === 'production' && (it.accounts || []).some((a) => map[a.id] && map[a.id].acct));
+  if (mapped) {
+    add(h('div', { class: 'btnrow bank-all' }, btn('Check all accounts (모든 계좌 새 거래 확인)', () => run('Checking for new transactions… (새 거래를 확인하는 중)', async () => {
+      const list = await api.checkAll();
+      S.busy = '';
+      if (list.length) api.onLines(list[0]); else S.msg = 'No new transactions (새 거래가 없어요)';
+    }), { id: 'bank-all', class: 'btn' })),
+    h('p', { class: 'hint' }, 'New transactions are also checked when you open the app (앱을 열면 새 거래를 저절로 확인해서 알려 드려요)'));
+  }
   items.forEach((it) => {
     const test = it.env !== 'production';
     const box = h('div', { class: 'bank-item', 'data-item': it.id },
@@ -109,13 +118,14 @@ export function bankCard(api) {
     const saved = map[a.id] || {};
     const known = (id) => id && api.accounts.some((x) => String(x.account_id) === String(id));
     const cur = S.pick[a.id] !== undefined ? S.pick[a.id] : known(saved.acct) ? String(saved.acct) : B.suggest(a, api.accounts);
-    const title = a.name + (a.mask ? ' ••' + a.mask : '');
+    const title = B.acctTitle(a);
     const sel = h('select', { class: 'bank-acct', 'aria-label': title + ' — Ledger account (장부 계좌)', onchange: (e) => { S.pick[a.id] = e.target.value; redraw(); } },
       h('option', { value: '' }, 'Choose the ledger account… (장부 계좌 고르기)'),
       api.accounts.map((x) => h('option', { value: x.account_id, selected: String(x.account_id) === cur }, Lg.accLabel(x))));
     const get = () => run('Reading from the bank… (은행에서 읽는 중)', async () => {
       const r = B.range(S.range, cur, test ? [] : api.stmtLines, Lg.todayStr());
       const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
+      if (!test && String(saved.acct || '') !== cur) await api.saveMap(a.id, cur);   // 짝을 기억해야 새 거래를 저절로 확인할 수 있음
       S.busy = '';
       api.onLines({ lines: d.lines, waiting: d.waiting, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
     });

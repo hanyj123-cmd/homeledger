@@ -71,6 +71,23 @@ export function mapRow(settings, bankAccId, patch, now) {
   m[bankAccId] = Object.assign({}, m[bankAccId], patch);
   return M.metaRow(settings, MAP_KEY, m, 'bank', now);
 }
+export const acctTitle = (a) => a.name + (a.mask ? ' ••' + a.mask : '');
+
+// 새 거래 중 "제외"를 고른 것들의 고유번호 (다음에 또 새 거래로 뜨지 않게). 계좌마다 한 줄, 최근 200개
+const skipKey = (bankAccId) => 'bank.skip.' + bankAccId;
+export function readSkips(settings, bankAccId) {
+  const v = M.readJson(settings, skipKey(bankAccId), []);
+  return new Set((Array.isArray(v) ? v : []).map(String));
+}
+/** add = 이번에 제외한 id 들, drop = 제외했다가 이번에 가져온 id 들. 바뀐 게 없으면 null */
+export function skipRow(settings, bankAccId, add, drop, now) {
+  const cur = readSkips(settings, bankAccId);
+  const next = new Set(cur);
+  drop.forEach((x) => next.delete(x));
+  add.forEach((x) => next.add(x));
+  if (next.size === cur.size && Array.from(next).every((x) => cur.has(x))) return null;
+  return M.metaRow(settings, skipKey(bankAccId), Array.from(next).slice(-200), 'bank', now);
+}
 /** 카드·계좌 끝 4자리가 하나만 맞으면 그 계좌를 미리 골라 둡니다 (저장은 가져올 때) */
 export function suggest(bankAcc, accounts) {
   const mask = String((bankAcc && bankAcc.mask) || '');

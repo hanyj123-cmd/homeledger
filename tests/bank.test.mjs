@@ -3,6 +3,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import * as I from '../js/importer.js';
 import * as B from '../js/bank.js';
+import * as Inbox from '../js/bankinbox.js';
 import { CONFIG } from '../js/config.js';
 
 let n = 0, bad = 0;
@@ -149,4 +150,35 @@ ok(B.suggest({ mask: '1234' }, Array.from(accMap.values())) === '1010' && B.sugg
 ok(B.range('auto', '1010', have, '2026-12-31').start === '2026-12-13' && B.range('auto', '1010', [], '2026-12-31').start === '2026-12-01' && B.range('90', '1010', have, '2026-12-31').start === '2026-10-02', 'period');
 const row = B.mapRow([], 'pa1', { acct: '1010', flip: true }, 'now');
 ok(B.readMap([row]).pa1.acct === '1010', 'account pairing saved');
+// ───────── 새 거래 알림 ─────────
+globalThis.localStorage = { getItem: (k) => (k === 'hl_token' ? JSON.stringify({ token: 't', expiresAt: Date.now() + 9e6 }) : null), setItem() {}, removeItem() {} };
+globalThis.sessionStorage = globalThis.localStorage;
+(await import('../js/auth.js')).init();
+const D = (settings, stmtLines) => ({ settings, stmtLines: stmtLines || [], accounts: Array.from(accMap.values()), rules: [] });
+let calls = [], login = false, down = false;
+const fake = async (action, b) => {
+  calls.push(action);
+  if (action === 'bankStatus') return { items: [{ id: 'i1', env: 'production', institution: 'TD', accounts: [{ id: 'pa1', name: 'Chq', mask: '1234' }, { id: 'pa2', name: 'other' }] }, { id: 'i2', env: 'sandbox', institution: 'Test', accounts: [{ id: 'pa3', name: 'x' }] }] };
+  if (login || down) { const e = new Error('x'); e.code = login ? 'login' : 'server'; throw e; }
+  return { lines: [line('a', '2026-12-20', 5.25), line('b', '2026-12-21', 9)], waiting: 1 };
+};
+const o = (x) => Object.assign({ call: fake, today: '2026-12-31', now: 1e12 }, x);
+const row2 = B.mapRow([row], 'pa3', { acct: '1010' }, 'now');
+const set0 = [B.mapRow([], 'pa1', { acct: '1010' }, 'now')];
+await Inbox.check(() => D([]), o()); ok(calls.length === 0, 'no paired account → the server is not called');
+Inbox._reset(); await Inbox.check(() => D([row2]), o());
+ok(calls.filter((c) => c === 'bankTxns').length === 1, 'only paired accounts of real banks are read');
+Inbox._reset(); calls = []; await Inbox.check(() => D(set0), o());
+let pd = Inbox.pending(D(set0), [], accMap);
+ok(pd.length === 1 && pd[0].count === 2 && pd[0].accountId === '1010', 'two new');
+ok(Inbox.pending(D(set0, have), [], accMap)[0].count === 1, 'one already imported on another device → one left');
+const skipped = B.skipRow(set0, 'pa1', ['b'], [], 'now');
+ok(Inbox.pending(D(set0.concat(skipped), have), [], accMap).length === 0, 'the one left out does not come back');
+ok(B.skipRow(set0.concat(skipped), 'pa1', ['b'], [], 'now') === null && B.readSkips([B.skipRow(set0.concat(skipped), 'pa1', [], ['b'], 'now')], 'pa1').size === 0, 'skip list: no needless write, can be undone');
+calls = []; await Inbox.check(() => D(set0), o({ now: 1e12 + 3600e3 })); ok(calls.length === 0, 'not again within 3 hours');
+login = true; await Inbox.check(() => D(set0), o({ now: 1e12 + 4 * 3600e3 }));
+ok(Inbox.loginNeeded().join() === 'TD' && Inbox.pending(D(set0), [], accMap)[0].count === 2, 'login needed is told, earlier ones stay');
+login = false; down = true; await Inbox.check(() => D(set0), o({ now: 1e12 + 9 * 3600e3 }));
+ok(Inbox.pending(D(set0), [], accMap)[0].count === 2, 'a failed check keeps what we had');
+let threw = false; try { await Inbox.check(() => D(set0), o({ force: true })); } catch (e) { threw = true; } ok(threw, 'asked by hand → the error is shown');
 console.log(bad ? bad + ' of ' + n + ' FAILED' : 'bank tests passed (' + n + ' checks)'); process.exit(bad ? 1 : 0);
