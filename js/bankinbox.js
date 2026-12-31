@@ -17,7 +17,7 @@ let lastTry = 0;
 let running = null;
 let cache = { k: null, v: [] };
 
-const empty = () => ({ at: 0, accts: {}, login: [] });
+const empty = () => ({ v: 2, at: 0, accts: {}, login: [], loans: {}, terms: {} });   // loans = { 연결 id: 상태 }, terms = { 은행 계좌 id: 이율·결제일 … }
 export function _reset(v) { box = v || null; lastTry = 0; running = null; cache = { k: null, v: [] }; }
 
 /** 짝지어 둔 계좌가 있는지 (없으면 서버를 부르지 않음) */
@@ -34,7 +34,7 @@ export function check(data, opts) {
   return running;
 }
 async function run(data, o) {
-  if (!box) { try { box = (await getMeta(KEY)) || empty(); } catch (e) { box = empty(); } cache.k = null; }
+  if (!box) { try { box = (await getMeta(KEY)) || empty(); if (box.v !== 2) box = Object.assign(empty(), { accts: box.accts || {}, login: box.login || [] }); } catch (e) { box = empty(); } cache.k = null; }
   const now = o.now || Date.now();
   const d = data();
   if (!getToken() || !d || !hasMapped(d.settings)) return true;
@@ -46,14 +46,15 @@ async function run(data, o) {
     const st = await call('bankStatus');
     const map = B.readMap(d.settings);
     const known = new Set((d.accounts || []).map((a) => String(a.account_id)));
-    const next = { at: now, accts: {}, login: [] };
-    const jobs = [];
+    const next = Object.assign(empty(), { at: now, server: st.v || 1 });
+    const jobs = [], loanJobs = [];
     let failed = null;
     (st.items || []).filter((it) => it.env === 'production').forEach((it) => {
       const mine = (it.accounts || []).filter((a) => map[a.id] && known.has(String(map[a.id].acct)));
       mine.forEach((a) => { if (box.accts[a.id]) next.accts[a.id] = box.accts[a.id]; });   // 못 읽으면 지난번 것을 그대로
       if (it.needsLogin) { if (mine.length) next.login.push(it.institution); return; }
       mine.forEach((a) => jobs.push({ it, a }));
+      if ((st.v || 1) >= 5 && mine.some((a) => a.type === 'credit' || a.type === 'loan')) loanJobs.push(it);
     });
     const worker = async () => {
       for (;;) {
@@ -62,13 +63,23 @@ async function run(data, o) {
         const r = B.range('auto', map[j.a.id].acct, d.stmtLines, today);
         try {
           const got = await call('bankTxns', { itemId: j.it.id, accountId: j.a.id, start: r.start, end: r.end });
-          next.accts[j.a.id] = { itemId: j.it.id, name: j.it.institution + ' · ' + B.acctTitle(j.a) + ' · ' + r.start + ' – ' + r.end, lines: got.lines, waiting: got.waiting };
+          next.accts[j.a.id] = { itemId: j.it.id, name: j.it.institution + ' · ' + B.acctTitle(j.a) + ' · ' + r.start + ' – ' + r.end, lines: got.lines, waiting: got.waiting, waitingSum: got.waitingSum || 0, balance: got.balance || null };
         } catch (e) {
           if (e && e.code === 'login') { if (next.login.indexOf(j.it.institution) < 0) next.login.push(j.it.institution); } else failed = e;
         }
       }
     };
     await Promise.all([worker(), worker(), worker()]);
+    // 카드·대출 정보. 못 받아도 거래·잔액에는 영향이 없음
+    await Promise.all(loanJobs.map(async (it) => {
+      const keep = () => { next.loans[it.id] = (box.loans || {})[it.id] || 'wait'; (it.accounts || []).forEach((a) => { if ((box.terms || {})[a.id]) next.terms[a.id] = box.terms[a.id]; }); };
+      try {
+        const got = await call('bankLoans', { itemId: it.id });
+        if (got.state === 'wait') { keep(); return; }
+        next.loans[it.id] = got.state;
+        got.loans.forEach((x) => { next.terms[x.id] = x; });
+      } catch (e) { keep(); }
+    }));
     if (failed) { next.at = box.at; if (o.force) throw failed; }     // 일부를 못 읽었으면 곧 다시 시도
     box = next; cache.k = null;
     try { await setMeta(KEY, box); } catch (e) { /* 저장 못 해도 이번에는 보여 줌 */ }
@@ -80,8 +91,11 @@ async function run(data, o) {
 
 export function loginNeeded() { return box ? box.login.slice() : []; }
 
-/** 새 거래가 있는 계좌들 → 가져오기 화면(showBank)에 그대로 넘길 수 있는 모양 + count */
-export function pending(data, items, accMap) {
+/** 마지막으로 확인한 내용 (없으면 null) */
+export function info() { return box && box.at ? box : null; }
+
+/** 짝지은 은행 계좌마다 미리보기 줄: [{ bankAccId, acct, name, balance, waiting, waitingSum, rows, entry, flip }] */
+export function accounts(data, items, accMap) {
   if (!box || !data) return [];
   if (cache.k && cache.k.data === data && cache.k.items === items && cache.k.box === box) return cache.v;
   const map = B.readMap(data.settings);
@@ -89,12 +103,21 @@ export function pending(data, items, accMap) {
   Object.keys(box.accts).forEach((id) => {
     const e = box.accts[id], m = map[id];
     if (!m || !accMap.has(String(m.acct))) return;
-    const rows = I.buildPreview(I.linesFromBank(e.lines, { flip: !!m.flip }).lines, {
-      accountId: String(m.acct), accMap, accounts: data.accounts, rules: data.rules, items, stmtLines: data.stmtLines, bank: true, ignored: B.readSkips(data.settings, id)
+    out.push({
+      bankAccId: id, acct: String(m.acct), flip: !!m.flip, name: e.name, itemId: e.itemId, balance: e.balance || null, waiting: e.waiting, waitingSum: e.waitingSum || 0, lines: e.lines,
+      rows: I.buildPreview(I.linesFromBank(e.lines, { flip: !!m.flip }).lines, {
+        accountId: String(m.acct), accMap, accounts: data.accounts, rules: data.rules, items, stmtLines: data.stmtLines, bank: true, ignored: B.readSkips(data.settings, id)
+      })
     });
-    const count = rows.filter((r) => !r.line.dup && !r.line.ignored).length;
-    if (count) out.push({ lines: e.lines, waiting: e.waiting, test: false, bankAccId: id, accountId: String(m.acct), flip: !!m.flip, name: e.name, count });
   });
   cache = { k: { data, items, box }, v: out };
   return out;
+}
+
+/** 새 거래가 있는 계좌들 → 가져오기 화면(showBank)에 그대로 넘길 수 있는 모양 + count */
+export function pending(data, items, accMap) {
+  return accounts(data, items, accMap).map((a) => ({
+    lines: a.lines, waiting: a.waiting, balance: a.balance, test: false, bankAccId: a.bankAccId, accountId: a.acct, flip: a.flip, name: a.name,
+    count: a.rows.filter((r) => !r.line.dup && !r.line.ignored).length
+  })).filter((b) => b.count);
 }

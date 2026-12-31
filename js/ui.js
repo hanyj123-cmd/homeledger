@@ -126,6 +126,7 @@ export function pageApi(extra) {
     go: (tab, patch) => { Object.assign(state, patch || {}); state.tab = tab; drill.close(); renderAll(); },
     goSearch: (text) => { state.query = text; state.acct = ''; state.tab = 'txns'; drill.close(); renderAll(); },
     openCategoryForm: (o) => catform.openCategoryForm(pageApi(), o),
+    reviewBank: (bankAccId) => { const b = inbox.pending(state.data, state.d.items, state.d.accMap).find((x) => x.bankAccId === bankAccId); if (b) importui.queueBank(b); state.tab = 'import'; drill.close(); renderAll(); },
     drillApi, auth, sync, theme
   }, extra || {});
 }
@@ -208,8 +209,8 @@ async function checkBank() {
   if (!state.d || document.visibilityState === 'hidden') return;
   try {
     await inbox.check(() => state.data);
-    const k = inbox.pending(state.data, state.d.items, state.d.accMap).map((b) => b.bankAccId + b.count).join() + '|' + inbox.loginNeeded().join();
-    if (k !== bankSeen) { bankSeen = k; if (state.tab === 'summary' || state.tab === 'txns') renderBody(); }
+    const k = inbox.pending(state.data, state.d.items, state.d.accMap).map((b) => b.bankAccId + b.count).join() + '|' + inbox.loginNeeded().join() + '|' + ((inbox.info() || {}).at || 0);
+    if (k !== bankSeen) { bankSeen = k; if (state.tab === 'summary' || state.tab === 'txns' || (state.tab === 'wealth' && (state.wl || {}).tab === 'bank')) renderBody(); }
   } catch (e) { console.error(e); }
 }
 /** 요약 · 거래 탭 위쪽: 은행에서 들어온 새 거래 / 다시 로그인 알림 */
@@ -223,6 +224,13 @@ function bankNotice(v) {
     icon('import', 20), h('span', null, n + ' new from your bank (은행에서 온 새 거래 ' + n + '건 확인하기)'), icon('right', 18)));
   if (login.length) add.push(h('button', { type: 'button', class: 'xf-notice', id: 'bank-relogin', onclick: () => go(null) },
     icon('accounts', 20), h('span', null, login.join(', ') + ': '), h('span', null, 'sign in to the bank again (은행에 다시 로그인해 주세요)'), icon('right', 18)));
+  // 요약에서만: 이유를 모르는 잔액 차이 · 일주일 안의 결제일 → 자산·부채 › 은행
+  const view = state.tab === 'summary' ? wealth.bankView(pageApi()) : null;
+  const toBank = (id, ic, text) => add.push(h('button', { type: 'button', class: 'xf-notice', id, onclick: () => { state.wl = Object.assign(state.wl || {}, { tab: 'bank' }); state.tab = 'wealth'; drill.close(); renderAll(); } }, icon(ic, 20), h('span', null, text), icon('right', 18)));
+  const off = view ? view.rows.filter((x) => x.state === 'off').length : 0;
+  const due = view ? view.dues.filter((x) => !x.done && x.days <= 7).length : 0;
+  if (off) toBank('bank-off', 'accounts', off + ' account(s) do not match the bank (은행 잔액과 안 맞는 계좌 ' + off + '개 확인하기)');
+  if (due) toBank('bank-due', 'calendar', due + ' payment(s) due within a week (일주일 안에 결제일인 카드·대출 ' + due + '개)');
   if (!add.length) return;
   const pg = v.querySelector('.page');
   (pg || v).prepend(...add);

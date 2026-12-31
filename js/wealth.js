@@ -9,8 +9,11 @@ import { icon } from './icons.js';
 import { layoutOf } from './layout.js';
 import { lineChart, barChart, donut, hbars, compact } from './charts.js';
 import * as F from './wealth-forms.js';
+import * as BC from './bankcheck.js';
+import * as Inbox from './bankinbox.js';
+import { startLink } from './bankui.js';
 
-const TABS = [['overview', 'Overview', '개요'], ['assets', 'Assets', '자산'], ['loans', 'Loans', '대출'], ['debts', 'Debts', '부채'], ['stocks', 'Stocks', '주식'], ['accrued', 'Accrued', '미지급']];
+const TABS = [['overview', 'Overview', '개요'], ['bank', 'Bank', '은행'], ['assets', 'Assets', '자산'], ['loans', 'Loans', '대출'], ['debts', 'Debts', '부채'], ['stocks', 'Stocks', '주식'], ['accrued', 'Accrued', '미지급']];
 const KIND_LABEL = {
   cash: 'Cash (현금)', invest: 'Investment (투자)', fixed: 'Fixed asset (집·차)', other: 'Other (기타)',
   card: 'Credit card (카드)', loan: 'Loan (대출)', loc: 'Credit line (한도)', accrued: 'Accrued (미지급)', clearing: 'Clearing (정산 중)'
@@ -18,6 +21,18 @@ const KIND_LABEL = {
 const KIND_TAB = { invest: 'stocks', fixed: 'assets', loan: 'loans', card: 'debts', loc: 'debts', accrued: 'accrued' };
 const TAB_LABEL = { stocks: 'Stocks', assets: 'Assets', loans: 'Loans', debts: 'Debts', accrued: 'Accrued' };
 const KIND_ICON = { cash: 'coin', invest: 'chart', fixed: 'house', other: 'coin', card: 'accounts', loan: 'house', loc: 'accounts', accrued: 'calendar', clearing: 'transfer' };
+
+/** 은행 비교 결과와 카드·대출 정보 (은행 탭과 요약 화면의 알림이 같이 씀). 확인한 적이 없으면 null */
+export function bankView(api) {
+  const box = Inbox.info();
+  if (!box) return null;
+  const today = api.today || L.todayStr();
+  const list = Inbox.accounts(api.data, api.items, api.accMap);
+  const rows = BC.compare(list, { items: api.items, accMap: api.accMap, overrides: api.overridesFor(L.monthOf(today)), acks: BC.readAcks(api.data.settings), today });
+  const loans = list.filter((e) => (box.terms || {})[e.bankAccId]).map((e) => Object.assign({}, box.terms[e.bankAccId], { acct: e.acct }));
+  const limits = list.filter((e) => e.balance && e.balance.limit > 0 && api.accMap.get(e.acct).type === 'LIABILITY').map((e) => ({ acct: e.acct, limit: e.balance.limit }));
+  return { box, list, rows, loans, limits, dues: BC.dues(loans, today) };
+}
 const looksLikeCar = (a) => /CAR|VEHICLE|SUV|AUTO|TRUCK|CIVIC|HONDA|TOYOTA/i.test(String(a.name) + ' ' + String(a.subtype));
 
 export function render(api) {
@@ -123,7 +138,7 @@ export function render(api) {
   function paint() {
     charts.splice(0).forEach((c) => { try { c.destroy(); } catch (e) { /* 이미 정리됨 */ } });
     body.replaceChildren();
-    const fn = { overview, assets, loans, debts, stocks, accrued }[ws.tab] || overview;
+    const fn = { overview, bank, assets, loans, debts, stocks, accrued }[ws.tab] || overview;
     try { body.append(fn()); } catch (e) {
       console.error(e);
       body.append(h('div', { class: 'card warn-card', role: 'alert' }, '이 탭을 그리는 중 오류가 났어요: ' + (e && e.message ? e.message : e) + ' — 다른 탭은 정상입니다.'));
@@ -219,6 +234,109 @@ export function render(api) {
     wrap.append(el('div', 'wl-cols',
       listCard('wl-list-assets', 'Assets', '자산', bs.assets, bs.totalAssets, false),
       listCard('wl-list-debts', 'Debts', '부채', bs.liabilities, bs.totalLiab, true)));
+    return wrap;
+  }
+
+  // ═════════════════════ 은행 (잔액 확인 · 카드·대출 정보) ═════════════════════
+  function bank() {
+    const wrap = el('div', 'wl-stack');
+    const name = (id) => { const a = accMap.get(String(id)); return a ? L.accLabel(a) : id; };
+    const m = ws.msg.bank;
+    const btn = (label, onclick, o) => h('button', Object.assign({ type: 'button', class: 'btn secondary sm', onclick }, o || {}), label);
+    const goBank = (b) => btn(b || 'Bank connection (은행 연결)', () => api.go('import'), { id: 'wl-b-go', class: 'btn' });
+    if (!Inbox.hasMapped(api.data.settings)) {
+      wrap.append(h('section', { class: 'card wl-card', id: 'wl-b-empty' }, el('div', 'wl-head', el('div', 'ti', sectTitle('Bank balance check', '은행 잔액 확인'))),
+        el('p', 'wl-p', 'Connect a bank and match its accounts to the ledger first (먼저 은행을 연결하고, 계좌마다 장부 계좌를 정해 주세요)'), el('div', 'btnrow', goBank())));
+      return wrap;
+    }
+    const v = bankView(api);
+    const refresh = btn(m && m.busy ? 'Checking… (확인 중)' : 'Check now (지금 확인)', async () => {
+      ws.msg.bank = { busy: true }; paint();
+      try { await Inbox.check(() => api.data, { force: true }); ws.msg.bank = null; } catch (e) { ws.msg.bank = { err: (e && e.message) || String(e) }; }
+      api.rerender();
+    }, { id: 'wl-b-check', class: 'btn', disabled: !!(m && m.busy) });
+    const at = v ? new Date(v.box.at) : null;
+    const good = v ? v.rows.filter((x) => x.state === 'ok').length : 0;
+    const off = v ? v.rows.filter((x) => x.state === 'off').length : 0;
+    wrap.append(h('section', { class: 'card wl-card', id: 'wl-b-sum' },
+      el('div', 'wl-head', el('div', 'ti', sectTitle('Bank balance check', '은행 잔액 확인'), el('span', 'sub', at ? [at.getFullYear(), at.getMonth() + 1, at.getDate()].map((n) => String(n).padStart(2, '0')).join('-') + ' ' + [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':') : '')), refresh),
+      m && m.err ? h('div', { class: 'err', role: 'alert', id: 'wl-b-err' }, m.err) : null,
+      v ? el('p', 'wl-p', v.rows.length + ' accounts: ' + good + ' match, ' + off + ' to look at (계좌 ' + v.rows.length + '개 중 ' + good + '개가 맞고, ' + off + '개는 확인이 필요해요)') : el('p', 'wl-p', 'Not checked yet (아직 확인하지 않았어요)'),
+      v && v.list.some((e) => !e.balance) ? note('BankApi.gs in Apps Script is an older copy, so balances are missing. Paste the new one, deploy a new version and check again (Apps Script 의 BankApi.gs 가 예전 코드라 잔액을 못 받았어요. 새 코드로 바꾸고 새 버전으로 배포한 뒤 다시 확인하세요)') : null,
+      note('The bank sends its balance about once a day (은행 잔액은 하루에 한 번쯤 새로 들어와요)')));
+    if (!v) return wrap;
+
+    const TEXT = {
+      ok: ['Matches', '맞아요'], new: ['New transactions', '새 거래가 있어요'], pending: ['Pending', '확정 전 거래'], left: ['Left out', '제외한 거래'],
+      known: ['Known difference', '알고 있는 차이'], valued: ['Valued', '평가액과 비교'], off: ['Check', '확인 필요'], none: ['No balance', '비교 못 함']
+    };
+    const why = (x) => {
+      const d = fmt(Math.abs(x.rest));
+      if (x.state === 'ok') return x.maybeDup ? 'The balance already matches, but ' + x.newN + ' new transactions are waiting. You may have typed them in already, so check before importing (잔액은 이미 맞는데 새 거래 ' + x.newN + '건이 남아 있어요. 직접 적어 둔 거래일 수 있으니 가져오기 전에 확인하세요)' : '';
+      if (x.state === 'new') return 'Import ' + x.newN + ' new transactions and it matches (새 거래 ' + x.newN + '건을 가져오면 맞아요)';
+      if (x.state === 'pending') return 'The rest is still pending at the bank, ' + d + ' (나머지 ' + d + ' 는 은행에서 아직 확정되지 않은 거래예요)';
+      if (x.state === 'left') return 'The rest is what you left out when importing, ' + d + ' (나머지 ' + d + ' 는 가져올 때 제외한 거래예요)';
+      if (x.state === 'valued') return 'This account uses a calculated value, not the transactions (이 계좌는 거래가 아니라 시세나 상환표로 계산한 값을 써요)';
+      if (x.state === 'none') return 'The bank gave no CAD balance (은행이 캐나다 달러 잔액을 주지 않았어요)';
+      const base = x.newN ? 'Even after the ' + x.newN + ' new transactions, ' + d + ' is unexplained (새 거래 ' + x.newN + '건을 가져와도 ' + d + ' 가 안 맞아요)' : d + ' is unexplained (' + d + ' 가 안 맞아요)';
+      return base;
+    };
+    const list = el('div', 'wl-debtgrid');
+    const order = { off: 0, new: 1, left: 2, pending: 3, valued: 4, known: 5, none: 6, ok: 7 };
+    v.rows.slice().sort((a, b) => order[a.state] - order[b.state] || Math.abs(b.rest) - Math.abs(a.rest)).forEach((x) => {
+      const t = TEXT[x.state], entry = v.list.find((e) => e.bankAccId === x.bankAccId);
+      const acts = [];
+      if (x.newN) acts.push(btn('Review ' + x.newN + ' new (새 거래 ' + x.newN + '건 확인)', () => api.reviewBank(x.bankAccId), { class: 'btn sm wl-b-review' }));
+      if (x.state === 'off') {
+        if (x.hint && x.hint.kind === 'extra') acts.push(btn('Open that transaction (그 거래 열기)', () => api.openForm(x.hint.id)));
+        if (x.hint && x.hint.kind === 'opening') acts.push(btn('Set the opening balance (기초잔액 넣기)', () => api.openForm(null, { kind: 'OPENING', accountId: x.acct, amountText: String(x.hint.amount), date: BC.dayBefore(x.hint.first) }), { class: 'btn secondary sm wl-b-open' }));
+        acts.push(btn('I know why (알고 있어요)', () => save(BC.ackRow(api.data.settings, x.acct, x.rest, L.nowIso()), 'Saved. You are told again only if it changes (저장했어요. 차이가 달라지면 다시 알려 드려요)'), { class: 'btn secondary sm wl-b-ack' }));
+      }
+      if (x.state === 'known') acts.push(btn('Tell me again (다시 알려 주기)', () => save(BC.ackRow(api.data.settings, x.acct, null, L.nowIso()), 'Saved (저장했어요)')));
+      const text = why(x);
+      const hint = x.state !== 'off' || !x.hint ? null : x.hint.kind === 'extra'
+        ? note(x.hint.date + ' ' + x.hint.merchant + ' ', h('span', null, 'is the same amount and only in the ledger. Is it a duplicate? (가계부에만 있고 금액이 똑같아요. 두 번 들어간 거래인지 확인해 보세요)'))
+        : note('This account has no opening balance, which is the usual reason (이 계좌에는 기초잔액이 없어요. 보통 이것 때문이에요)');
+      list.append(h('section', { class: 'card wl-card', 'data-acct': x.acct, 'data-state': x.state },
+        el('div', 'wl-head', el('div', 'ti', h('b', null, name(x.acct)), el('span', 'sub', entry ? entry.name.split(' · ').slice(0, 2).join(' · ') : '')),
+          el('span', 'pillt wl-b-st ' + x.state, t[0] + ' (' + t[1] + ')')),
+        x.bank === null ? null : el('div', 'wl-kvs', kv('Bank (은행)', signed(x.bank)), kv('Ledger (가계부)', signed(x.ledger)), kv('Difference (차이)', signed(x.diff))),
+        text ? note(text) : null, hint, acts.length ? el('div', 'btnrow', ...acts) : null));
+    });
+    wrap.append(list);
+
+    // ── 카드·대출 정보
+    const states = Object.keys(v.box.loans || {}).map((id) => [id, v.box.loans[id]]);
+    const consent = states.filter((x) => x[1] === 'consent');
+    const inst = (id) => { const e = v.list.find((y) => y.itemId === id); return e ? e.name.split(' · ')[0] : 'Bank'; };
+    const changes = BC.debtChanges(v.loans, v.limits, meta.debts, new Set(Object.keys(meta.loans || {})));
+    const card = h('section', { class: 'card wl-card', id: 'wl-b-loans' }, el('div', 'wl-head', el('div', 'ti', sectTitle('Cards and loans', '카드 · 대출 정보'))));
+    if (v.dues.length) {
+      card.append(el('div', 'wl-list', v.dues.map((x) => {
+        const when = x.done ? 'Paid (결제함)' : x.days < 0 ? 'Past due ' + -x.days + ' days (' + -x.days + '일 지남)' : x.days === 0 ? 'Due today (오늘)' : 'In ' + x.days + ' days (' + x.days + '일 남음)';
+        return el('div', 'wl-row wl-b-due', el('span', 'mid', el('span', 't', name(x.acct)), el('span', 's', x.due + (x.min > 0 ? ' · ' : ''), x.min > 0 ? h('span', null, 'Minimum ' + fmt(x.min) + ' (최소 ' + fmt(x.min) + ')') : null)),
+          el('span', 'amt', el('b', null, x.stmt === null || x.stmt === undefined ? (x.min > 0 ? fmt(x.min) : '—') : fmt(x.stmt)), el('span', 'pillt wl-b-st ' + (x.done ? 'ok' : x.overdue || x.days <= 3 ? 'off' : 'new'), when)));
+      })), note('Payment due dates. The amount is the last statement balance (결제일이에요. 금액은 지난 명세서 잔액이에요)'));
+    }
+    if (changes.length) {
+      const show = (c) => [['apr', 'APR', '%'], ['limit', 'Limit (한도)', '$'], ['min', 'Minimum (최소)', '$']].filter((k) => c.to[k[0]]).map((k) => {
+        const f = (n) => (k[2] === '%' ? pct(n, 2) : fmt(n));
+        return el('div', 'wl-s', k[1] + ' ' + (c.from[k[0]] ? f(c.from[k[0]]) : '—') + ' → ', h('b', null, f(c.to[k[0]])));
+      });
+      card.append(el('div', 'wl-list', changes.map((c) => el('div', 'wl-row', el('span', 'mid', el('span', 't', name(c.acct)), ...show(c))))),
+        el('div', 'btnrow', btn('Use the bank values in Debts (부채 탭에 적용하기)', (e) => {
+          const map = Object.assign({}, api.meta().debts);
+          changes.forEach((c) => { map[c.acct] = Object.assign({}, map[c.acct], c.to); });
+          save(rowOf(M.KEYS_META.debts, map, 'debts'), 'Applied (적용했어요)', e.currentTarget);
+        }, { class: 'btn', id: 'wl-b-apply' })));
+    } else if (v.loans.length || v.limits.length) card.append(note('The Debts tab already uses the bank values (부채 탭에 은행 값이 이미 들어 있어요)'));
+    consent.forEach((x) => card.append(el('div', 'wl-row', el('span', 'mid', el('span', 't', inst(x[0])), el('span', 's', 'Card and loan details need your permission, no new connection is used (카드·대출 정보는 허용이 필요해요. 무료 연결은 더 쓰지 않아요)')),
+      btn('Allow (허용하기)', () => { api.go('import'); startLink({ itemId: x[0], loans: true }); }, { class: 'btn sm wl-b-allow' }))));
+    const none = states.filter((x) => x[1] === 'none').map((x) => inst(x[0]));
+    if (none.length) card.append(note(h('span', null, none.join(', ') + ' '), h('span', null, 'does not give rates or due dates. Type them in the Debts tab (이율과 결제일을 주지 않아요. 부채 탭에 직접 넣어 주세요)')));
+    if (states.some((x) => x[1] === 'wait')) card.append(note('Still being prepared. Check again later (아직 준비 중이에요. 나중에 다시 확인해 주세요)'));
+    if (card.childNodes.length === 1) card.append(note('No card or loan is connected (연결된 카드나 대출이 없어요)'));
+    wrap.append(card);
     return wrap;
   }
 

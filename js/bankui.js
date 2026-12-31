@@ -41,6 +41,8 @@ const check = () => run('Checking the connection… (연결을 확인하는 중)
   await finish();
   if (!S.st.added.length && !S.st.errors.length && !S.msg) S.msg = 'Not finished yet. Complete the bank sign-in, then check again (아직 끝나지 않았어요. 은행 로그인을 마친 뒤 다시 확인해 주세요)';
 });
+/** 다른 화면(자산·부채 › 은행)에서 은행 로그인 페이지를 준비할 때 */
+export function startLink(body) { return start(body); }
 const start = (body) => run('Preparing the sign-in page… (로그인 페이지 준비 중)', async () => { S.link = Object.assign(await B.call('bankLink', body), { accounts: !!body.accounts }); });
 
 // 은행 로그인 페이지에 다녀오면 저절로 확인
@@ -143,7 +145,7 @@ export function bankCard(api) {
       const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
       if (!test && String(saved.acct || '') !== cur) await api.saveMap(a.id, cur);   // 짝을 기억해야 새 거래를 저절로 확인할 수 있음
       S.busy = '';
-      api.onLines({ lines: d.lines, waiting: d.waiting, loading: !!d.loading, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
+      api.onLines({ lines: d.lines, waiting: d.waiting, loading: !!d.loading, balance: d.balance, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
     });
     return h('div', { class: 'bank-row' },
       h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, title), sel),

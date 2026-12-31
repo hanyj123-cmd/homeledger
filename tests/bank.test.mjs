@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import * as I from '../js/importer.js';
 import * as B from '../js/bank.js';
 import * as Inbox from '../js/bankinbox.js';
+import * as BC from '../js/bankcheck.js';
 import { CONFIG } from '../js/config.js';
 
 let n = 0, bad = 0;
@@ -34,7 +35,7 @@ function server(over) {
   w.post = (p) => { const r = w.raw(JSON.stringify(Object.assign({ token: 't' }, p))); return r && JSON.parse(r.t); };
   return w;
 }
-const ACCTS = [{ account_id: 'pa1', name: 'TD CHEQUING', mask: '1234', type: 'depository', subtype: 'checking', balances: { current: 5 } }];
+const ACCTS = [{ account_id: 'pa1', name: 'TD CHEQUING', mask: '1234', type: 'depository', subtype: 'checking', balances: { current: 5, iso_currency_code: 'CAD' } }];
 
 let s = server();
 ok(s.post({ action: 'parseReceipt' }) === null && s.raw('not json') === null, 'other actions fall through to the existing doPost');
@@ -102,6 +103,24 @@ ok(full().loading === false, 'history complete');
 s.plaid['/transactions/sync'] = { error_code: 'INTERNAL_SERVER_ERROR' };
 ok(full().loading === false && full().lines.length === 2, 'remembered, not asked again');
 ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: 'x', end: 'y' }).code === 'bad_request', 'bad dates');
+ok(r.waitingSum === 9 && r.balance && r.balance.current === 5, 'balance and pending total come with the transactions');
+// 카드·대출 정보
+const loans = () => s.post({ action: 'bankLoans', itemId: 'it1' });
+s.plaid['/liabilities/get'] = { liabilities: { student: null, credit: [{ account_id: 'pc', aprs: [{ apr_percentage: 22.99, apr_type: 'cash_apr' }, { apr_percentage: 19.99, apr_type: 'purchase_apr' }], minimum_payment_amount: 10, next_payment_due_date: '2027-01-05', last_statement_balance: 321.5, last_statement_issue_date: '2026-12-12', last_payment_amount: 50, last_payment_date: '2026-12-01', is_overdue: false }], mortgage: [{ account_id: 'pm', interest_rate: { percentage: 4.2 }, next_monthly_payment: 2100, next_payment_due_date: '2027-01-15' }] } };
+r = loans();
+ok(r.state === 'ok' && r.loans[0].apr === 19.99 && r.loans[0].min === 10 && r.loans[0].due === '2027-01-05' && r.loans[1].apr === 4.2 && r.loans[1].min === 2100, 'card and mortgage terms');
+s.plaid['/liabilities/get'] = { error_code: 'ADDITIONAL_CONSENT_REQUIRED' };
+ok(loans().state === 'consent', 'permission needed');
+s.post({ action: 'bankLink', itemId: 'it1', loans: true });
+ok(s.calls[s.calls.length - 1].body.additional_consented_products.join() === 'liabilities' && s.calls[s.calls.length - 1].body.access_token === TOKEN, 'permission is asked on the same connection');
+s.props.set('BANK_PENDING', '[]');
+s.plaid['/liabilities/get'] = { error_code: 'PRODUCTS_NOT_SUPPORTED' };
+ok(loans().state === 'none', 'bank without it');
+const nc = s.calls.length; loans(); ok(s.calls.length === nc, 'not asked again for a week');
+// 이 Plaid 계정에 liabilities 가 없어도 은행 연결은 되어야 함
+const s6 = server();
+s6.plaid['/link/token/create'] = (b) => (b.additional_consented_products ? { error_code: 'INVALID_PRODUCT' } : { link_token: 'x', hosted_link_url: 'https://secure.plaid.com/hl/9' });
+ok(s6.post({ action: 'bankLink', env: 'production' }).ok, 'connects without card terms when the account does not have them');
 s.plaid['/transactions/get'] = { error_code: 'PRODUCT_NOT_READY' };
 ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' }).code === 'wait', 'not ready yet');
 s.plaid['/transactions/get'] = { error_code: 'ITEM_LOGIN_REQUIRED' };
@@ -223,4 +242,28 @@ ok(Inbox.loginNeeded().join() === 'TD' && Inbox.pending(D(set0), [], accMap)[0].
 login = false; down = true; await Inbox.check(() => D(set0), o({ now: 1e12 + 9 * 3600e3 }));
 ok(Inbox.pending(D(set0), [], accMap)[0].count === 2, 'a failed check keeps what we had');
 let threw = false; try { await Inbox.check(() => D(set0), o({ force: true })); } catch (e) { threw = true; } ok(threw, 'asked by hand → the error is shown');
+// ───────── 잔액 확인 ─────────
+const am = new Map([['1010', acc('1010', 'ASSET')], ['2010', acc('2010', 'LIABILITY')], ['5010', acc('5010', 'EXPENSE')]]);
+const it = (id, date, a, amt, o) => Object.assign({ txn: Object.assign({ txn_id: id, date, merchant: 'M' + id }, (o || {}).txn), ps: [{ account_id: a, amount_cad: amt }], desc: { kind: (o || {}).kind || 'EXPENSE' } });
+const book = [it('o', '2026-01-01', '1010', 1000, { kind: 'OPENING' }), it('t1', '2026-12-01', '1010', -200, { txn: { statement_line_id: 's' } }), it('t2', '2026-12-05', '1010', -30), it('f', '2027-02-01', '1010', -999), it('c0', '2026-01-01', '2010', -100, { kind: 'OPENING' }), it('c1', '2026-12-02', '2010', -50, { txn: { statement_line_id: 's' } })];
+const nl = (amount, o) => Object.assign({ line: Object.assign({ amount }, (o || {}).line), action: (o || {}).action || 'NEW' });
+const cmp = (acct, current, o) => BC.compare([Object.assign({ bankAccId: 'b', acct, name: 'n', balance: { current, currency: 'CAD' }, waitingSum: 0, rows: [] }, o)], { items: book, accMap: am, overrides: (o || {}).ov || new Map(), acks: (o || {}).acks || {}, today: '2026-12-31' })[0];
+ok(cmp('1010', 770).state === 'ok' && cmp('2010', 150).state === 'ok', 'matches (future-dated entries are not counted; a card owes 150)');
+ok(cmp('1010', 720, { rows: [nl(50)] }).state === 'new' && cmp('2010', 200, { rows: [nl(50)] }).state === 'new' && cmp('1010', 870, { rows: [nl(-100)] }).state === 'new', 'new transactions explain it: spending, card, deposit');
+ok(cmp('1010', 770, { rows: [nl(50, { action: 'MATCH' })] }).state === 'ok' && cmp('1010', 720, { rows: [nl(50, { action: 'MATCH' })] }).state === 'off', 'a line linked to an existing entry changes no balance');
+ok(cmp('1010', 750, { waitingSum: 20 }).state === 'pending', 'pending explains it');
+ok(cmp('1010', 745, { rows: [nl(25, { line: { ignored: true }, action: 'SKIP' })] }).state === 'left', 'left-out lines explain it');
+let c = cmp('1010', 800);
+ok(c.state === 'off' && c.rest === 30 && c.hint.kind === 'extra' && c.hint.id === 't2', 'points at the entry the bank does not have');
+ok(cmp('1010', 900, { acks: { 1010: 130 } }).state === 'known' && cmp('1010', 901, { acks: { 1010: 130 } }).state === 'off', 'a known difference is told again once it changes');
+c = BC.compare([{ bankAccId: 'b', acct: '1010', name: 'n', balance: { current: 500, currency: 'CAD' }, rows: [] }], { items: [it('t9', '2026-12-05', '1010', -30, { txn: { statement_line_id: 's' } })], accMap: am, overrides: new Map(), acks: {}, today: '2026-12-31' })[0];
+ok(c.hint.kind === 'opening' && c.hint.amount === 530, 'missing opening balance, with the amount');
+c = BC.compare([{ bankAccId: 'b', acct: '1010', name: 'n', balance: { current: 500, currency: 'CAD' }, rows: [nl(10, { line: { date: '2026-03-02' } })] }], { items: [], accMap: am, overrides: new Map(), acks: {}, today: '2026-12-31' })[0];
+ok(c.hint.first === '2026-03-02' && c.hint.amount === 510, 'opening balance goes before the oldest new transaction');
+ok(cmp('1010', 770, { rows: [nl(50)] }).maybeDup === true, 'already equal with new lines waiting → warns about typed-in ones');
+ok(cmp('1010', 9000, { ov: new Map([['1010', 8000]]) }).state === 'valued' && cmp('1010', null).state === 'none' && cmp('1010', 5, { balance: { current: 5, currency: 'USD' } }).state === 'none', 'valued, missing and foreign balances');
+const du = BC.dues([{ acct: 'a', due: '2027-01-05', min: 10, stmt: 300, stmtDate: '2026-12-12', paid: 300, paidDate: '2026-12-20' }, { acct: 'b', due: '2027-01-03', min: 10, stmt: 300, stmtDate: '2026-12-12', paid: 50, paidDate: '2026-12-01' }, { acct: 'c', due: '2026-10-01', min: 1 }, { acct: 'd', due: '' }], '2026-12-31');
+ok(du.map((x) => x.acct + x.days + x.done).join() === 'b3false,a5true', 'due dates: nearest first, paid ones marked, stale ones dropped');
+const ch = BC.debtChanges([{ acct: '2010', apr: 19.99, min: 10 }, { acct: 'L', apr: 4.2, min: 2100 }], [{ acct: '2010', limit: 5000 }], { 2010: { apr: 19.99, limit: 3000 } }, new Set(['L']));
+ok(JSON.stringify(ch.map((x) => [x.acct, x.to])) === JSON.stringify([['2010', { limit: 5000, min: 10 }], ['L', { apr: 4.2 }]]), 'only what differs; a scheduled loan keeps its own payment');
 console.log(bad ? bad + ' of ' + n + ' FAILED' : 'bank tests passed (' + n + ' checks)'); process.exit(bad ? 1 : 0);

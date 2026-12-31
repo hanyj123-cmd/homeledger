@@ -30,7 +30,7 @@ export function closeForm() { if (active) active(); }
 
 /**
  * api: { h, fmt, toast, state, reload, renderBody, defaultOwner?: string, openScan?: fn }
- * txnId: 수정할 거래 id (없으면 새 거래), defaults: { kind, fromId, toId, date, categoryId }
+ * txnId: 수정할 거래 id (없으면 새 거래), defaults: { kind, fromId, toId, accountId, amountText, date, categoryId }
  */
 export function openForm(api, txnId, defaults) {
   if (active) active(true);
@@ -49,6 +49,8 @@ export function openForm(api, txnId, defaults) {
     if (df.kind) f.kind = df.kind;
     if (df.fromId) f.fromId = String(df.fromId);
     if (df.toId) f.toId = String(df.toId);
+    if (df.accountId) f.accountId = String(df.accountId);
+    if (df.amountText) f.amountText = String(df.amountText);
     if (df.date) f.date = df.date;
     if (df.categoryId) { f.categoryId = String(df.categoryId); f.categoryTouched = true; }
   }

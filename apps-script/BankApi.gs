@@ -18,14 +18,15 @@
  *   - Every bank request checks the Google sign-in here, on its own: the token must have been issued to this app
  *     (client id) and the e-mail must be in BANK_ALLOWED_EMAILS. With no list set, everything is refused.
  *   - Plaid keys and bank access tokens stay in Script Properties. They are never sent to the browser, the sheet or the repo.
- *   - Read only: the only Plaid product requested is `transactions`. Nothing here can move money.
+ *   - Read only: the only Plaid products used are `transactions` (with balances) and `liabilities` (card and loan terms).
+ *     Nothing here can move money.
  *
  * The bank sign-in happens on Plaid's own page (Hosted Link), so no bank password passes through the app or this script.
  */
 
 var BANK_CLIENT_ID_ = '73033444727-eihfhc1s2pnls6uqo677202nl88fpm4i.apps.googleusercontent.com';   // same public id as js/config.js
 var BANK_HOSTS_ = { sandbox: 'https://sandbox.plaid.com', production: 'https://production.plaid.com' };
-var BANK_VERSION_ = 4;                // the app asks for a new paste when this is too old
+var BANK_VERSION_ = 5;                // the app asks for a new paste when this is too old
 var BANK_MAX_ITEMS_ = 10;             // Plaid Trial plan: 10 connections in total, removing one does not free it
 var BANK_DAYS_ = 730;                 // history asked for when a bank is first connected: Plaid's maximum, 2 years (cannot be changed later)
 var BANK_PENDING_KEY_ = 'BANK_PENDING';
@@ -44,6 +45,7 @@ function bankRoute_(e) {
     else if (p.action === 'bankLink') out = bankLink_(p, who);
     else if (p.action === 'bankFinish') out = bankFinish_(who);
     else if (p.action === 'bankTxns') out = bankTxns_(p);
+    else if (p.action === 'bankLoans') out = bankLoans_(p);
     else if (p.action === 'bankRemove') out = bankRemove_(p);
     else throw bankError_('bad_request', 'Unknown bank action');
     out.ok = true;
@@ -169,12 +171,19 @@ function bankLink_(p, who) {
     var it = bankItem_(p.itemId);
     env = it.env; itemId = it.id; body.access_token = it.token;
     if (p.accounts) body.update = { account_selection_enabled: true };
+    if (p.loans) body.additional_consented_products = ['liabilities'];
   } else {
     if (env === 'production' && bankUsed_() >= BANK_MAX_ITEMS_) throw bankError_('limit', 'All ' + BANK_MAX_ITEMS_ + ' trial connections are used');
     body.products = ['transactions'];
     body.transactions = { days_requested: BANK_DAYS_ };
+    body.additional_consented_products = ['liabilities'];      // only asks for permission; banks without it still connect
   }
-  var r = plaid_(env, '/link/token/create', body);
+  var r;
+  try { r = plaid_(env, '/link/token/create', body); } catch (e) {
+    if (!body.additional_consented_products || p.loans || !/PRODUCT/.test(e.plaid || '')) throw e;
+    delete body.additional_consented_products;                 // this Plaid account may not have it: connect without
+    r = plaid_(env, '/link/token/create', body);
+  }
   if (!r.hosted_link_url) throw bankError_('server', 'Plaid did not return a sign-in page');
   bankLocked_(function () {
     var list = bankPending_();
@@ -215,6 +224,7 @@ function bankFinish_(who) {
           bankSave_(it);
           if (success && !it.needsLogin) {
             if (w.accounts) asked = true;
+            it.noLoans = 0;
             fresh = fresh.concat(bankRefreshAccounts_(it).map(function (a) { return a.id; }));
             added.push(it.id);
           }
@@ -266,7 +276,7 @@ function bankTxns_(p) {
   var it = bankItem_(p.itemId);
   var day = /^\d{4}-\d{2}-\d{2}$/;
   if (!day.test(String(p.start)) || !day.test(String(p.end)) || p.start > p.end) throw bankError_('bad_request', 'Bad date range');
-  var lines = [], waiting = 0, offset = 0, total = 0, accounts = null;
+  var lines = [], waiting = 0, waitingSum = 0, offset = 0, total = 0, accounts = null;
   try {
     do {
       var r = plaid_(it.env, '/transactions/get', {
@@ -277,7 +287,7 @@ function bankTxns_(p) {
       total = r.total_transactions || 0;
       accounts = accounts || r.accounts;
       page.forEach(function (t) {
-        if (t.pending) { waiting++; return; }           // the bank may still change these: they come once posted
+        if (t.pending) { waiting++; waitingSum += t.amount; return; }           // the bank may still change these: they come once posted
         lines.push({ id: t.transaction_id, date: t.date, description: String(t.original_description || t.name || t.merchant_name || '').slice(0, 200), amount: t.amount, currency: t.iso_currency_code || t.unofficial_currency_code || '' });
       });
       offset += page.length;
@@ -299,7 +309,46 @@ function bankTxns_(p) {
       if (plaid_(it.env, '/transactions/sync', { access_token: it.token, count: 1 }).transactions_update_status === 'HISTORICAL_UPDATE_COMPLETE') { it.history = true; bankSave_(it); }
     } catch (e2) { /* only a hint: the transactions above are fine */ }
   }
-  return { env: it.env, lines: lines, waiting: waiting, loading: !it.history };
+  var acc = (accounts || []).filter(function (a) { return a.account_id === p.accountId; })[0], b = (acc && acc.balances) || {};
+  return {
+    env: it.env, lines: lines, waiting: waiting, waitingSum: Math.round(waitingSum * 100) / 100, loading: !it.history,
+    balance: { current: bankNum_(b.current), available: bankNum_(b.available), limit: bankNum_(b.limit), currency: b.iso_currency_code || b.unofficial_currency_code || '' }
+  };
+}
+function bankNum_(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
+
+/**
+ * Card and loan terms of one connection (rate, minimum payment, due date, last statement).
+ * state: 'ok', 'consent' (the bank sign-in must allow it first), 'none' (this bank does not give it), 'wait' (still preparing)
+ */
+function bankLoans_(p) {
+  var it = bankItem_(p.itemId);
+  if (it.noLoans && Date.now() - it.noLoans < 7 * 86400e3) return { state: 'none', loans: [] };
+  var r;
+  try { r = plaid_(it.env, '/liabilities/get', { access_token: it.token }); } catch (e) {
+    if (e.code === 'login') { it.needsLogin = true; bankSave_(it); throw e; }
+    if (e.code === 'wait') return { state: 'wait', loans: [] };
+    if (/CONSENT/.test(e.plaid || '')) return { state: 'consent', loans: [] };
+    if (/PRODUCT|LIABILITY|NO_ACCOUNTS/.test(e.plaid || '')) { it.noLoans = Date.now(); bankSave_(it); return { state: 'none', loans: [] }; }
+    throw e;
+  }
+  var out = [], l = r.liabilities || {};
+  Object.keys(l).forEach(function (kind) {
+    (Array.isArray(l[kind]) ? l[kind] : []).forEach(function (x) {
+      if (!x || !x.account_id) return;
+      var aprs = (x.aprs || []).filter(function (a) { return bankNum_(a.apr_percentage) !== null; });
+      var buy = aprs.filter(function (a) { return a.apr_type === 'purchase_apr'; })[0] || aprs.sort(function (a, b) { return b.apr_percentage - a.apr_percentage; })[0];
+      var min = [x.minimum_payment_amount, x.next_monthly_payment, x.next_payment_amount].map(bankNum_).filter(function (n) { return n !== null; })[0];
+      out.push({
+        id: x.account_id, kind: kind,
+        apr: buy ? buy.apr_percentage : bankNum_((x.interest_rate || {}).percentage) !== null ? x.interest_rate.percentage : bankNum_(x.interest_rate_percentage),
+        min: min === undefined ? null : min, due: x.next_payment_due_date || '',
+        stmt: bankNum_(x.last_statement_balance), stmtDate: x.last_statement_issue_date || '',
+        paid: bankNum_(x.last_payment_amount), paidDate: x.last_payment_date || '', overdue: x.is_overdue === true
+      });
+    });
+  });
+  return { state: 'ok', loans: out };
 }
 
 /** Ends the connection at Plaid and forgets its token. The ledger is not touched. */

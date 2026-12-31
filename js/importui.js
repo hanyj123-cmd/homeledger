@@ -80,6 +80,7 @@ export function render(api) {
   function showBank(b) {
     reset();
     S.bank = b; S.kind = 'BANK'; S.fileName = b.name; S.accountId = b.accountId; S.imgFlip = !!b.flip;
+    if (b.balance && typeof b.balance.current === 'number' && b.balance.currency === 'CAD') S.balance = String(b.balance.current);   // 새 계좌의 기초잔액 계산에 씀
     reparse();
   }
 
@@ -298,7 +299,7 @@ export function render(api) {
   function isNewAcct() { return S.kind === 'BANK' && !isTest() && api.accMap.has(String(S.accountId)) && !api.items.some((it) => it.ps.some((p) => String(p.account_id) === String(S.accountId))); }
   /** 적어 준 은행 잔액에 맞는 기초잔액 거래. 안 적었거나 0 이면 null, 잘못 적었으면 오류 */
   function openingFor(rec) {
-    if (!isNewAcct() || !String(S.balance).trim()) return null;
+    if (!isNewAcct() || !String(S.balance).trim() || !rec.counts.created) return null;   // 하나도 안 가져오면 기초잔액도 만들지 않음
     const bal = L.parseMoney(S.balance);
     if (bal === null || !Number.isFinite(bal)) throw new Error('Check the balance you typed (적은 잔액을 확인하세요)');
     const net = rec.puts.Postings.filter((p) => String(p.account_id) === String(S.accountId)).reduce((s, p) => s + p.amount_cad, 0);
@@ -320,7 +321,7 @@ export function render(api) {
       isNewAcct() && n ? h('label', { class: 'field', id: 'imp-balance' },
         h('span', { class: 'lbl' }, api.accMap.get(String(S.accountId)).type === 'LIABILITY' ? 'Amount owed at the bank now (지금 은행에 갚을 금액 · 안 적어도 돼요)' : 'Balance at the bank now (지금 은행 잔액 · 안 적어도 돼요)'),
         h('input', { type: 'text', id: 'imp-bal', inputmode: 'decimal', autocomplete: 'off', value: S.balance, placeholder: '0.00', oninput: (e) => { S.balance = e.target.value; } }),
-        h('span', { class: 'hint' }, 'This account is new. With the balance filled in, the opening balance is worked out so the ledger matches the bank (새 계좌라서, 잔액을 넣으면 기초잔액을 계산해 가계부 잔액을 은행과 맞춰요)')) : null,
+        h('span', { class: 'hint' }, 'This account is new. The opening balance is worked out from this so the ledger matches the bank. Clear it to skip (새 계좌예요. 이 금액으로 기초잔액을 계산해 은행과 맞춰요. 원하지 않으면 지우세요)')) : null,
       isTest() ? h('div', { class: 'note', id: 'imp-test' }, 'Test bank: made-up transactions, nothing can be saved (연습용 은행이에요. 가짜 거래라 장부에 저장되지 않아요)') : null);
   }
 
@@ -484,7 +485,7 @@ export function render(api) {
       }
       await sync.saveBatch(rec.puts, ['Postings', 'Transactions', 'StatementLines', 'Rules', 'ImportProfiles', 'Settings']);
       const dates = S.preview.filter((r) => r.action !== 'SKIP').map((r) => r.line.date).sort();
-      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length, bankAccId: S.bank ? S.bank.bankAccId : '' };
+      S.done = { counts: rec.counts, month: dates.length ? Lg.monthOf(dates[dates.length - 1]) : '', review: S.preview.filter((r) => r.action === 'NEW' && String(r.target) === L.UNCATEGORIZED_ID).length, bankAccId: S.bank ? S.bank.bankAccId : '', opening: open0 ? open0.txn.total_cad : null };
       await api.reload();
       draw();
       if (rec.remember && rec.remember.length) await openRemember(api, rec.remember);
@@ -499,6 +500,7 @@ export function render(api) {
     const next = d.bankAccId ? inbox().find((b) => b.bankAccId !== d.bankAccId) : null;   // 새 거래가 남은 다음 은행 계좌
     return h('div', { class: 'card center', id: 'imp-done' },
       h('p', null, 'Imported: ' + d.counts.created + ' new, ' + d.counts.matched + ' linked, ' + d.counts.skipped + ' skipped (가져오기 완료: 신규 ' + d.counts.created + ', 연결 ' + d.counts.matched + ', 제외 ' + d.counts.skipped + ')'),
+      typeof d.opening === 'number' ? h('p', { class: 'muted', id: 'imp-opened' }, 'Opening balance set to ' + fmt(d.opening) + ' (기초잔액을 ' + fmt(d.opening) + ' 로 맞췄어요)') : null,
       d.review ? h('p', { class: 'muted' }, d.review + ' line(s) are Uncategorized (미분류 ' + d.review + '건) — search "Uncategorized" in Transactions to fix (거래 탭에서 검색해 고치세요).') : null,
       h('div', { class: 'btnrow' },
         next ? h('button', { type: 'button', class: 'btn', id: 'imp-next', onclick: () => showBank(next) }, 'Next account, ' + next.count + ' new (다음 계좌 새 거래 ' + next.count + '건)') : null,
