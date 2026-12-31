@@ -95,6 +95,12 @@ const T = (id, amount, o) => Object.assign({ transaction_id: id, date: '2026-12-
 s.plaid['/transactions/get'] = (b) => ({ accounts: ACCTS, total_transactions: 3, transactions: [T('a', 5.25), T('b', -100), T('c', 9, { pending: true })].slice(b.options.offset, b.options.offset + 2) });
 r = s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' });
 ok(r.lines.length === 2 && r.waiting === 1 && r.lines[0].amount === 5.25 && r.lines[0].description === 'TIM HORTONS #12', 'all pages read, pending left out');
+ok(r.loading === true && s.post({ action: 'bankStatus' }).items[0].days === 730 && s.calls.find((c) => c.path === '/link/token/create').body.transactions.days_requested === 730, 'two years asked for, and told while the older part is still coming');
+s.plaid['/transactions/sync'] = { transactions_update_status: 'HISTORICAL_UPDATE_COMPLETE' };
+const full = () => s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' });
+ok(full().loading === false, 'history complete');
+s.plaid['/transactions/sync'] = { error_code: 'INTERNAL_SERVER_ERROR' };
+ok(full().loading === false && full().lines.length === 2, 'remembered, not asked again');
 ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: 'x', end: 'y' }).code === 'bad_request', 'bad dates');
 s.plaid['/transactions/get'] = { error_code: 'PRODUCT_NOT_READY' };
 ok(s.post({ action: 'bankTxns', itemId: 'it1', accountId: 'pa1', start: '2026-12-01', end: '2026-12-31' }).code === 'wait', 'not ready yet');
@@ -166,7 +172,7 @@ const manual = [{ txn: { txn_id: 't1', date: '2026-12-18', merchant: 'Tim Horton
 ok(acts(prev([line('a', '2026-12-20', 5.25)], [], manual)) === 'MATCH', 'links to the one typed by hand');
 
 ok(B.suggest({ mask: '1234' }, Array.from(accMap.values())) === '1010' && B.suggest({ mask: '9' }, Array.from(accMap.values())) === '', 'account picked by last 4 digits');
-ok(B.range('auto', '1010', have, '2026-12-31').start === '2026-12-13' && B.range('auto', '1010', [], '2026-12-31').start === '2026-12-01' && B.range('90', '1010', have, '2026-12-31').start === '2026-10-02', 'period');
+ok(B.range('auto', '1010', have, '2026-12-31').start === '2026-12-13' && B.range('auto', '1010', [], '2026-12-31').start === '2025-12-31' && B.range('730', '1010', [], '2026-12-31').start === '2024-12-31' && B.range('90', '1010', have, '2026-12-31').start === '2026-10-02', 'period');
 const rbc = [acc('1020', 'ASSET', { name: 'RBC Chequing', last4: '1234' })];
 ok(B.suggest({ mask: '1234' }, rbc, 'TD Canada Trust') === '' && B.suggest({ mask: '1234' }, rbc, 'Royal Bank of Canada') === '1020', 'same digits at another bank are not suggested');
 const na = (a, inst, list) => { const x = B.newAccount(a, inst, list || [], ''); return [x.type, x.preset.subtype, x.preset.institution, x.preset.name, x.preset.last4].join('|'); };

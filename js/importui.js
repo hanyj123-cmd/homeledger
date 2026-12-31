@@ -273,10 +273,11 @@ export function render(api) {
     const selects = new Map();
     // 은행 연결은 겹치는 날짜를 매번 다시 읽으므로, 이미 있는 거래는 접어 둡니다
     const old = [];
-    S.preview.forEach((r, i) => { const el = lineRow(r, i, targetOpts, selects); if (isOld(r)) old.push(el); else list.append(el); });
+    S.preview.forEach((r, i) => { if (isOld(r)) old.push([r, i]); else list.append(lineRow(r, i, targetOpts, selects)); });
     if (S.kind === 'BANK' && !list.childNodes.length) list.append(h('p', { class: 'card center', id: 'imp-none' }, 'No new transactions (새 거래가 없어요)'));
     wrap.append(list);
-    if (old.length) wrap.append(h('details', { class: 'note', id: 'imp-old' }, h('summary', null, 'Already in the ledger or left out before: ' + old.length + ' (이미 있거나 전에 제외한 거래 ' + old.length + '건)'), old));
+    // 1년치면 수백 줄이라, 펼칠 때 만듭니다
+    if (old.length) wrap.append(h('details', { class: 'note', id: 'imp-old', ontoggle: (e) => { const d = e.currentTarget; if (d.open && d.children.length === 1) d.append(...old.map(([r, i]) => lineRow(r, i, targetOpts, selects))); } }, h('summary', null, 'Already in the ledger or left out before: ' + old.length + ' (이미 있거나 전에 제외한 거래 ' + old.length + '건)')));
     wrap.append(h('div', { class: 'err', id: 'imp-commit-err', role: 'alert' }),
       h('div', { class: 'btnrow' },
         h('button', { type: 'button', class: 'btn', id: 'imp-commit', disabled: !canCommit(t), onclick: onCommit }, commitLabel(t)),
@@ -314,6 +315,7 @@ export function render(api) {
     return h('div', { class: 'card', id: 'imp-bank-head' },
       h('div', { class: 'row-title' }, S.bank.name),
       h('div', { class: 'row-sub' }, n ? n + ' transactions read (거래 ' + n + '건을 읽었어요)' : 'Nothing posted in this period (이 기간에 확정된 거래가 없어요)'),
+      S.bank.loading ? h('div', { class: 'note', id: 'imp-loading', role: 'status' }, 'The bank is still sending older transactions, so this may not be all. Go back and try again later before you save (은행이 과거 거래를 아직 보내는 중이라 전부가 아닐 수 있어요. 저장하지 말고 조금 뒤에 다시 가져오세요)') : null,
       S.bank.waiting ? h('div', { class: 'note' }, S.bank.waiting + ' still pending at the bank, they come next time (아직 확정되지 않은 ' + S.bank.waiting + '건은 다음에 들어와요)') : null,
       isNewAcct() && n ? h('label', { class: 'field', id: 'imp-balance' },
         h('span', { class: 'lbl' }, api.accMap.get(String(S.accountId)).type === 'LIABILITY' ? 'Amount owed at the bank now (지금 은행에 갚을 금액 · 안 적어도 돼요)' : 'Balance at the bank now (지금 은행 잔액 · 안 적어도 돼요)'),

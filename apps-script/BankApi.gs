@@ -25,9 +25,9 @@
 
 var BANK_CLIENT_ID_ = '73033444727-eihfhc1s2pnls6uqo677202nl88fpm4i.apps.googleusercontent.com';   // same public id as js/config.js
 var BANK_HOSTS_ = { sandbox: 'https://sandbox.plaid.com', production: 'https://production.plaid.com' };
-var BANK_VERSION_ = 3;                // the app asks for a new paste when this is too old
+var BANK_VERSION_ = 4;                // the app asks for a new paste when this is too old
 var BANK_MAX_ITEMS_ = 10;             // Plaid Trial plan: 10 connections in total, removing one does not free it
-var BANK_DAYS_ = 180;                 // history asked for when a bank is first connected (cannot be changed later)
+var BANK_DAYS_ = 730;                 // history asked for when a bank is first connected: Plaid's maximum, 2 years (cannot be changed later)
 var BANK_PENDING_KEY_ = 'BANK_PENDING';
 var BANK_USED_KEY_ = 'BANK_USED_PRODUCTION';
 var BANK_ITEM_PREFIX_ = 'BANK_ITEM_';
@@ -127,7 +127,7 @@ function bankLocked_(fn) {
 
 // What the browser may see: no tokens
 function bankPublic_(it) {
-  return { id: it.id, env: it.env, institution: it.institution || '', accounts: it.accounts || [], needsLogin: !!it.needsLogin, at: it.at, by: it.by || '' };
+  return { id: it.id, env: it.env, institution: it.institution || '', accounts: it.accounts || [], days: it.days || 180, needsLogin: !!it.needsLogin, at: it.at, by: it.by || '' };
 }
 
 /** Reads the account list again from Plaid. Returns the accounts that were not there before. */
@@ -226,7 +226,7 @@ function bankFinish_(who) {
         var ex;
         try { ex = plaid_(w.env, '/item/public_token/exchange', { public_token: r.public_token }); } catch (e3) { errors.push(String(e3.message)); return; }
         var inst = r.institution || {};
-        var rec = { id: ex.item_id, token: ex.access_token, env: w.env, institution: String(inst.name || 'Bank').slice(0, 60), accounts: [], at: Date.now(), by: who };
+        var rec = { id: ex.item_id, token: ex.access_token, env: w.env, institution: String(inst.name || 'Bank').slice(0, 60), accounts: [], days: BANK_DAYS_, at: Date.now(), by: who };
         bankSave_(rec);                                 // save the token first: losing it would waste a connection
         if (w.env === 'production') bankProps_().setProperty(BANK_USED_KEY_, String(bankUsed_() + 1));
         try { rec.accounts = bankAccounts_(plaid_(w.env, '/accounts/get', { access_token: rec.token }).accounts); bankSave_(rec); } catch (e4) { /* filled in by the first download */ }
@@ -293,7 +293,13 @@ function bankTxns_(p) {
     if (!(it.accounts || []).length) it.accounts = bankAccounts_(accounts);
     bankSave_(it);
   }
-  return { env: it.env, lines: lines, waiting: waiting };
+  // Right after connecting, Plaid first has about a month and loads the rest later. Tell the app until it is complete.
+  if (!it.history) {
+    try {
+      if (plaid_(it.env, '/transactions/sync', { access_token: it.token, count: 1 }).transactions_update_status === 'HISTORICAL_UPDATE_COMPLETE') { it.history = true; bankSave_(it); }
+    } catch (e2) { /* only a hint: the transactions above are fine */ }
+  }
+  return { env: it.env, lines: lines, waiting: waiting, loading: !it.history };
 }
 
 /** Ends the connection at Plaid and forgets its token. The ledger is not touched. */

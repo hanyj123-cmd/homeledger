@@ -1,5 +1,5 @@
 // 가져오기 화면의 "은행 연결" 카드. importui.js 에서 bankCard(api) 로 불러 씁니다.
-//   api = { h, toast, accounts, settings, stmtLines, saveMap(은행 계좌 id, 장부 계좌 id), addAccount(은행 계좌, 은행 연결) → 새 장부 계좌 id, checkAll() → 새 거래 목록, redraw(), onLines({lines, waiting, test, bankAccId, accountId, flip, name}) }
+//   api = { h, toast, accounts, settings, stmtLines, saveMap(은행 계좌 id, 장부 계좌 id), addAccount(은행 계좌, 은행 연결) → 새 장부 계좌 id, checkAll() → 새 거래 목록, redraw(), onLines({lines, waiting, loading, test, bankAccId, accountId, flip, name}) }
 import * as B from './bank.js';
 import * as Lg from './ledger.js';
 import { getToken } from './auth.js';
@@ -118,6 +118,7 @@ export function bankCard(api) {
     }
     (it.accounts || []).forEach((a) => box.append(accountRow(it, a, test)));
     if (!(it.accounts || []).length) box.append(h('p', { class: 'hint' }, 'The bank has not sent its account list yet (은행이 아직 계좌 목록을 보내지 않았어요)'));
+    if ((st.v || 1) >= 4 && it.days < 365) box.append(h('p', { class: 'hint' }, 'This bank was connected with ' + it.days + ' days of history. For older ones import a CSV file (이 은행은 과거 ' + it.days + '일까지만 받을 수 있어요. 더 옛날 거래는 CSV 파일로 가져오세요)'));
     if (!it.needsLogin && (st.v || 1) >= 3) box.append(btn('Add an account from this bank (이 은행 계좌 추가)', () => start({ itemId: it.id, accounts: true }), { class: 'btn secondary sm bank-more' }));
     add(box);
   });
@@ -142,7 +143,7 @@ export function bankCard(api) {
       const d = await B.call('bankTxns', { itemId: it.id, accountId: a.id, start: r.start, end: r.end }).catch((e) => { if (e.code === 'login') it.needsLogin = true; throw e; });
       if (!test && String(saved.acct || '') !== cur) await api.saveMap(a.id, cur);   // 짝을 기억해야 새 거래를 저절로 확인할 수 있음
       S.busy = '';
-      api.onLines({ lines: d.lines, waiting: d.waiting, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
+      api.onLines({ lines: d.lines, waiting: d.waiting, loading: !!d.loading, test: d.env !== 'production', bankAccId: a.id, accountId: cur, flip: !!saved.flip, name: it.institution + ' · ' + title + ' · ' + r.start + ' – ' + r.end });
     });
     return h('div', { class: 'bank-row' },
       h('div', { class: 'row-main' }, h('div', { class: 'row-title' }, title), sel),

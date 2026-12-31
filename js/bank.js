@@ -8,9 +8,9 @@ import { last4List } from './receipts.js';
 
 export const MAP_KEY = 'meta.bank';   // { 은행 계좌 id: { acct: 장부 계좌 id, flip: 부호 반대로 } }
 export const OVERLAP_DAYS = 7;        // 마지막으로 가져온 날보다 이만큼 앞에서부터 다시 읽기 (늦게 확정된 거래를 놓치지 않게. 이미 있는 건 중복으로 제외)
-export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)']];
+export const RANGES = [['auto', 'Since last import (마지막 이후)'], ['30', '30 days (30일)'], ['90', '90 days (90일)'], ['180', '180 days (180일)'], ['365', '1 year (1년)'], ['730', '2 years (2년)']];
 
-export const SERVER_VERSION = 3;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
+export const SERVER_VERSION = 4;      // BankApi.gs 의 BANK_VERSION_ 와 같아야 함
 
 const STEP = [
   [/credentials|username|password/, 'the bank user name and password', '은행 아이디·비밀번호를 넣는 단계'],
@@ -130,12 +130,12 @@ export function openingAmount(type, bankBalance, net) {
 
 const shift = (iso, days) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); };
 export const dayBefore = (iso) => shift(iso, -1);
-/** 읽어 올 기간. auto = 이 계좌의 마지막 명세서 줄 − 7일부터 (없으면 30일), 최대 180일 */
+/** 읽어 올 기간. auto = 이 계좌의 마지막 명세서 줄 − 7일부터 (가져온 적이 없으면 1년), 최대 2년 */
 export function range(kind, accountId, stmtLines, today) {
-  const oldest = shift(today, -180);
+  const oldest = shift(today, -730);
   if (kind !== 'auto') return { start: shift(today, -Number(kind)), end: today };
   const last = (stmtLines || []).filter((s) => String(s.account_id) === String(accountId) && !Lg.truthy(s.deleted) && /^\d{4}-\d{2}-\d{2}$/.test(String(s.date)) && s.date <= today)
     .reduce((m, s) => (s.date > m ? s.date : m), '');
-  const start = last ? shift(last, -OVERLAP_DAYS) : shift(today, -30);
+  const start = last ? shift(last, -OVERLAP_DAYS) : shift(today, -365);
   return { start: start < oldest ? oldest : start, end: today };
 }
